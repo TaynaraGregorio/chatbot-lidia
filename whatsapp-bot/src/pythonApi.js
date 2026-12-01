@@ -1,0 +1,91 @@
+import axios from "axios";
+
+const PYTHON_API_URL = process.env.PYTHON_API_URL || "http://127.0.0.1:5000";
+
+/**
+ * Consulta um usuário no painel UniTV via API Python.
+ *
+ * Timeout de 90s porque a consulta de verdade envolve o Selenium
+ * navegando no painel real e, se a sessão tiver caído, pode incluir um
+ * login completo com captcha (até 4 tentativas). Além disso, consultas
+ * simultâneas de clientes diferentes esperam na fila do lock da API.
+ */
+export async function consultarUsuario(painel = "unitv", usuario) {
+  const resposta = await axios.post(
+    `${PYTHON_API_URL}/consulta`,
+    { painel, usuario },
+    { timeout: 90_000 }
+  );
+  return resposta.data;
+}
+
+/**
+ * Preços de tabela de cada período, pra mostrar no menu.
+ * Retorna [{ meses, valor }, ...]. Só informativo: o valor cobrado é
+ * sempre decidido pela API no momento de gerar o PIX.
+ */
+export async function listarPlanos() {
+  const resposta = await axios.get(`${PYTHON_API_URL}/planos`, { timeout: 10_000 });
+  return resposta.data.planos;
+}
+
+/**
+ * Gera o PIX da renovação por `meses` (1, 3 ou 6). O valor NÃO é enviado:
+ * quem decide o preço é a API Python (config), pra um cliente nunca
+ * conseguir alterar o valor. Antes de gerar, a API confere os pontos do
+ * painel; sem pontos ela responde 409 com { motivo: "sem_pontos" }
+ * (o axios lança erro, e os dados ficam em erro.response.data).
+ *
+ * Retorna { pagamento_id, valor, meses, dias, qr_code, qr_code_base64, expira_em }.
+ */
+export async function criarPagamento(painel = "unitv", usuario, contato, meses) {
+  const resposta = await axios.post(
+    `${PYTHON_API_URL}/pagamento/criar`,
+    { painel, usuario, contato, meses },
+    { timeout: 30_000 }
+  );
+  return resposta.data;
+}
+
+/**
+ * Estado do pagamento no Mercado Pago.
+ * Retorna { status, aprovado, encerrado, renovado }.
+ */
+export async function consultarPagamento(pagamentoId) {
+  const resposta = await axios.get(
+    `${PYTHON_API_URL}/pagamento/${encodeURIComponent(pagamentoId)}`,
+    { timeout: 30_000 }
+  );
+  return resposta.data;
+}
+
+/**
+ * Fim do prazo do PIX: a API confere uma última vez. Se foi pago no último
+ * instante, retorna { aprovado: true }; senão desativa o link, libera os
+ * pontos reservados e retorna { aprovado: false, expirado: true }.
+ */
+export async function expirarPagamento(pagamentoId) {
+  const resposta = await axios.post(
+    `${PYTHON_API_URL}/pagamento/${encodeURIComponent(pagamentoId)}/expirar`,
+    {},
+    { timeout: 30_000 }
+  );
+  return resposta.data;
+}
+
+/**
+ * Pede pra API Python renovar o plano de um pagamento aprovado.
+ * Retorna { renovado: true, data_expiracao } ou
+ *         { renovado: false, motivo: "nao_implementado" }.
+ *
+ * Timeout de 90s pelo mesmo motivo da consulta (Selenium + fila do lock).
+ * É seguro chamar mais de uma vez: a API só renova uma vez por pagamento.
+ */
+export async function renovarPlano(pagamentoId) {
+  const resposta = await axios.post(
+    `${PYTHON_API_URL}/renovar`,
+    { pagamento_id: pagamentoId },
+    { timeout: 90_000 }
+  );
+  return resposta.data;
+}

@@ -1,0 +1,902 @@
+import base64
+import os
+import re
+import time
+from datetime import datetime
+from urllib.parse import urlparse
+
+from selenium.common.exceptions import (
+    InvalidSessionIdException,
+    NoSuchElementException,
+    StaleElementReferenceException,
+    TimeoutException,
+    WebDriverException,
+)
+from selenium.webdriver.common.action_chains import ActionChains
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.support.ui import WebDriverWait
+
+import config
+from panels.base import PainelBase, UsuarioInfo
+from utils.captcha import resolver_captcha_numerico
+
+
+class SessaoPerdidaError(Exception):
+    """O painel derrubou a sessão (token expirado/inválido)."""
+
+
+class PontosInsuficientesError(Exception):
+    """A conta de revenda não tem pontos suficientes pra renovar."""
+
+    def __init__(self, pontos: int, necessarios: int):
+        super().__init__(f"Pontos insuficientes: {pontos} disponível(is), {necessarios} necessário(s).")
+        self.pontos = pontos
+        self.necessarios = necessarios
+
+
+# Mensagens do tipo "login has been lost / expired" que o painel mostra em
+# toasts (ant-message / ant-notification) quando o token deixa de valer.
+PADRAO_SESSAO_PERDIDA = re.compile(
+    r"(login|session|sess[aã]o).{0,30}(lost|expired|invalid|expir)", re.IGNORECASE
+)
+
+
+class PainelUniTV(PainelBase):
+
+    URL_BASE = "https://panel-web.revenda.site/#/login"
+
+    # Ao reaproveitar uma sessão salva no perfil, o header do painel aparece
+    # ANTES do app validar o token no servidor. Se o token expirou, o erro
+    # ("login has been lost") + redirecionamento chegam segundos depois.
+    # Por isso, na primeira checagem esperamos esta janela antes de confiar.
+    JANELA_VALIDACAO_SESSAO = 5
+    # Ao relogar, remove o token salvo (senão o app pode "pular" a tela de login).
+    LIMPAR_TOKEN_AO_RELOGAR = True
+
+    _sessao_confirmada = False
+
+    # --- captcha / OCR ------------------------------------------------------
+    # Como o OCR erra bastante, muitas leituras são descartadas ANTES de enviar
+    # o formulário (tamanho errado). Por isso o limite de tentativas é maior.
+    MAX_TENTATIVAS_CAPTCHA = 12
+    CAPTCHA_TAMANHO = 4            # nº de dígitos do captcha (confira no debug_captcha.png)
+    SALVAR_AMOSTRAS_CAPTCHA = True  # grava imagens rotuladas pra calibrar o OCR
+    DIR_AMOSTRAS_CAPTCHA = "captchas_amostras"
+
+    TIMEOUT_CHECAGEM_LOGIN = 10
+    # Se o formulário de login ficar visível por este tempo (s), não há
+    # sessão: desiste na hora em vez de esperar o TIMEOUT inteiro.
+    GRACA_FORM_LOGIN = 3.0
+
+    TIMEOUT_BUSCA = 15          # tempo máximo esperando a tabela responder
+    ESTABILIDADE_BUSCA = 1.5    # tempo que o resultado precisa ficar parado
+
+    # --- sessão / login ---------------------------------------------------
+
+    def _aguardar_header_ou_login(self) -> bool:
+        """True se o header logado apareceu. False se o formulário de login
+        ficou à vista (= sem sessão, desiste rápido) ou se estourou o tempo.
+        Também imprime o aviso que o painel mostrar (ex.: 'login has been
+        lost'), que some da tela em poucos segundos."""
+        limite = time.monotonic() + self.TIMEOUT_CHECAGEM_LOGIN
+        form_desde = None
+        avisos: list[str] = []
+        achou = False
+        try:
+            while time.monotonic() < limite:
+                try:
+                    if self.driver.find_elements(By.CLASS_NAME, "xxl-header-user-dropdown__header"):
+                        achou = True
+                        return True
+
+                    for a in self.driver.find_elements(
+                        By.CSS_SELECTOR, ".ant-message, .ant-notification, .ant-modal"
+                    ):
+                        texto = (a.text or "").strip()
+                        if texto and texto not in avisos:
+                            avisos.append(texto)
+
+                    campos = self.driver.find_elements(By.ID, "form_item_account")
+                    if any(c.is_displayed() for c in campos):
+                        if form_desde is None:
+                            form_desde = time.monotonic()
+                        elif time.monotonic() - form_desde >= self.GRACA_FORM_LOGIN:
+                            return False
+                    else:
+                        form_desde = None
+                except StaleElementReferenceException:
+                    pass
+                time.sleep(0.25)
+            return False
+        finally:
+            if not achou and avisos:
+                print(f"[UniTV] Aviso mostrado pelo painel: {avisos}")
+
+    def sessao_ativa(self) -> bool:
+        if not self._aguardar_header_ou_login():
+            return False
+
+        if self._sessao_confirmada:
+            # Já validada nesta execução: checagem barata, sem esperar.
+            return not self._sessao_perdida()
+
+        # Primeira checagem: o header sozinho não prova nada. Espera o app
+        # validar o token e só confia se a sessão continuar de pé.
+        limite = time.monotonic() + self.JANELA_VALIDACAO_SESSAO
+        while time.monotonic() < limite:
+            if self._sessao_perdida():
+                print("[UniTV] Sessão salva está expirada (painel derrubou o login).")
+                return False
+            time.sleep(0.5)
+
+        self._sessao_confirmada = True
+        return True
+
+    def _sessao_perdida(self) -> bool:
+        """True se o painel derrubou a sessão: voltou pra tela de login, o
+        formulário de login está visível, ou apareceu o aviso de login perdido."""
+        try:
+            fragmento = urlparse(self.driver.current_url).fragment
+            if fragmento.startswith("/login"):
+                return True
+
+            campos = self.driver.find_elements(By.ID, "form_item_account")
+            if any(c.is_displayed() for c in campos):
+                return True
+
+            # Só olha os avisos (toasts/modais), não a página inteira, pra
+            # não confundir com texto de uma linha da tabela.
+            for aviso in self.driver.find_elements(
+                By.CSS_SELECTOR, ".ant-message, .ant-notification, .ant-modal"
+            ):
+                if PADRAO_SESSAO_PERDIDA.search(aviso.text or ""):
+                    return True
+            return False
+        except (WebDriverException, StaleElementReferenceException):
+            return False
+
+    def _relogar(self) -> None:
+        """Refaz o login completo depois que a sessão caiu com a API rodando."""
+        self._sessao_confirmada = False
+        if self.LIMPAR_TOKEN_AO_RELOGAR:
+            try:
+                self.driver.execute_script(
+                    "Object.keys(window.localStorage)"
+                    ".filter(k => k.endsWith('COMMON__LOCAL__KEY__'))"
+                    ".forEach(k => window.localStorage.removeItem(k));"
+                )
+            except WebDriverException:
+                pass
+        # Carga completa (não só mudança de hash) pra o app esquecer o estado antigo.
+        self.driver.get("about:blank")
+        self.login()
+        self._salvar_sessao()
+
+    def _com_relogin(self, acao, *args, **kwargs):
+        """Roda a ação; se falhar porque a sessão caiu, faz login de novo e
+        tenta UMA vez mais."""
+        try:
+            return acao(*args, **kwargs)
+        except (SessaoPerdidaError, TimeoutException, NoSuchElementException) as e:
+            if not isinstance(e, SessaoPerdidaError) and not self._sessao_perdida():
+                raise  # falha por outro motivo, não é sessão
+            print("[UniTV] Sessão perdida durante o uso — refazendo login e tentando de novo...")
+            self._relogar()
+            return acao(*args, **kwargs)
+
+    def login(self) -> None:
+        self.driver.get(config.UNITV_URL)
+
+        campo_usuario = self.wait.until(
+            EC.presence_of_element_located((By.ID, "form_item_account"))
+        )
+        campo_usuario.clear()
+        campo_usuario.send_keys(config.UNITV_USER)
+
+        time.sleep(0.5)
+
+        campo_senha = self.driver.find_element(
+            By.XPATH,
+            '//*[@id="app"]/div/div[2]/div/div[2]/div/div/form/div[2]/div/div[1]/div/span/input',
+        )
+        campo_senha.clear()
+        campo_senha.send_keys(config.UNITV_PASSWORD)
+
+        estatisticas = {"enviados": 0, "descartados": 0}
+
+        for tentativa in range(1, self.MAX_TENTATIVAS_CAPTCHA + 1):
+            print(f"[UniTV] Tentativa {tentativa} de {self.MAX_TENTATIVAS_CAPTCHA}...")
+            try:
+                self._preencher_captcha()
+                estatisticas["enviados"] += 1
+
+                botao_entrar = self.driver.find_element(
+                    By.CSS_SELECTOR, ".ant-btn.ant-btn-primary.ant-btn-lg.ant-btn-block"
+                )
+                botao_entrar.click()
+
+                if self._login_deu_certo():
+                    print("[UniTV] Login confirmado com sucesso.")
+                    self._sessao_confirmada = True
+                    self._salvar_amostra("ok")
+                    print(f"[UniTV] Resumo: {estatisticas['enviados']} envio(s), "
+                          f"{estatisticas['descartados']} leitura(s) descartada(s).")
+                    return
+
+                print(f"[UniTV] Tentativa {tentativa} falhou (captcha errado ou outro erro).")
+                self._salvar_amostra("erro")
+
+                if tentativa < self.MAX_TENTATIVAS_CAPTCHA:
+                    self._gerar_novo_captcha()
+
+            except InvalidSessionIdException:
+                print("[UniTV] O Chrome foi fechado/travou. Abortando sem novas tentativas.")
+                raise
+            except (WebDriverException, ValueError) as e:
+                if isinstance(e, ValueError):
+                    estatisticas["descartados"] += 1
+                print(f"[UniTV] Erro na tentativa {tentativa}: {type(e).__name__} — {e}")
+                if tentativa < self.MAX_TENTATIVAS_CAPTCHA:
+                    try:
+                        self._gerar_novo_captcha()
+                    except WebDriverException as e2:
+                        print(f"[UniTV] Não consegui gerar novo captcha: {type(e2).__name__}")
+
+            time.sleep(1.0)
+
+        raise RuntimeError(
+            f"Login falhou após {self.MAX_TENTATIVAS_CAPTCHA} tentativas. "
+            f"({estatisticas['enviados']} envio(s), {estatisticas['descartados']} leitura(s) descartada(s)). "
+            "Verifique se usuário/senha estão certos no .env, ou se o OCR "
+            "está lendo o captcha de forma consistente errada (nesse caso "
+            "pode ser necessário ajustar o pré-processamento em utils/captcha.py)."
+        )
+
+    # --- captcha ------------------------------------------------------------
+
+    def _src_captcha_atual(self) -> str | None:
+        try:
+            imgs = self.driver.find_elements(By.CSS_SELECTOR, "img[class*='h-40px']")
+            return imgs[0].get_attribute("src") if imgs else None
+        except StaleElementReferenceException:
+            return None
+
+    def _gerar_novo_captcha(self) -> None:
+        src_antigo = self._src_captcha_atual()
+        botao_novo_captcha = self.driver.find_element(
+            By.CSS_SELECTOR, "button.ant-btn-link[class*='p-3px']"
+        )
+        botao_novo_captcha.click()
+        print("[UniTV] Cliquei para gerar novo captcha.")
+
+        # Espera a imagem TROCAR de verdade. Antes só havia um sleep, e a
+        # checagem de "imagem carregada" passava com a imagem ANTIGA ainda
+        # na tela, então o mesmo captcha era lido de novo.
+        try:
+            WebDriverWait(self.driver, 6).until(
+                lambda d: self._src_captcha_atual() not in (None, "", src_antigo)
+            )
+        except TimeoutException:
+            print("[UniTV] Aviso: o captcha não mudou após o clique.")
+        time.sleep(0.3)
+
+    def _obter_png_captcha(self, imagem) -> bytes:
+        """Pega os bytes da imagem direto do navegador. O screenshot do
+        elemento saía em branco, então ele fica só como último recurso.
+        Não rebaixar a URL: isso poderia gerar OUTRO captcha no servidor."""
+        src = imagem.get_attribute("src") or ""
+        print(f"[UniTV] src do captcha: {src[:50]}... (tamanho={len(src)})")
+
+        # 1) src já é data URI: só decodificar
+        if src.startswith("data:image"):
+            return base64.b64decode(src.split(",", 1)[1])
+
+        # 2) Desenha num canvas com fundo branco e extrai o PNG
+        try:
+            b64 = self.driver.execute_script(
+                """
+                const i = arguments[0];
+                const c = document.createElement('canvas');
+                c.width = i.naturalWidth; c.height = i.naturalHeight;
+                const ctx = c.getContext('2d');
+                ctx.fillStyle = '#fff';
+                ctx.fillRect(0, 0, c.width, c.height);
+                ctx.drawImage(i, 0, 0);
+                return c.toDataURL('image/png').split(',')[1];
+                """,
+                imagem,
+            )
+            return base64.b64decode(b64)
+        except WebDriverException as e:
+            print(f"[UniTV] Canvas bloqueado ({type(e).__name__}), usando screenshot.")
+
+        # 3) Último recurso: screenshot do elemento
+        self.driver.execute_script("arguments[0].scrollIntoView({block:'center'});", imagem)
+        time.sleep(1.0)
+        return imagem.screenshot_as_png
+
+    def _salvar_amostra(self, rotulo: str) -> None:
+        """Guarda a última imagem do captcha numa subpasta (ok/erro/descartado),
+        com a leitura do OCR no nome do arquivo. Serve pra calibrar o OCR
+        com dados reais: a pasta 'ok' tem as leituras comprovadamente certas."""
+        if not self.SALVAR_AMOSTRAS_CAPTCHA:
+            return
+        ultimo = getattr(self, "_ultimo_captcha", None)
+        if not ultimo:
+            return
+        png, texto = ultimo
+        try:
+            pasta = os.path.join(self.DIR_AMOSTRAS_CAPTCHA, rotulo)
+            os.makedirs(pasta, exist_ok=True)
+            nome = f"{int(time.time() * 1000)}_{texto or 'vazio'}.png"
+            with open(os.path.join(pasta, nome), "wb") as f:
+                f.write(png)
+        except OSError as e:
+            print(f"[UniTV] Não consegui salvar amostra do captcha: {e}")
+        finally:
+            self._ultimo_captcha = None
+
+    def _preencher_captcha(self) -> None:
+        imagem_captcha = self.wait.until(
+            EC.presence_of_element_located((By.CSS_SELECTOR, "img[class*='h-40px']"))
+        )
+
+        # Espera a imagem realmente carregar (src preenchido e pixels reais).
+        WebDriverWait(self.driver, 10).until(
+            lambda d: d.execute_script(
+                "const i = arguments[0];"
+                "return i.complete && i.naturalWidth > 0 && !!i.src;",
+                imagem_captcha,
+            )
+        )
+        time.sleep(0.3)
+
+        png = self._obter_png_captcha(imagem_captcha)
+
+        tamanho = self.driver.execute_script(
+            "const i = arguments[0]; return [i.naturalWidth, i.naturalHeight];",
+            imagem_captcha,
+        )
+        print(f"[UniTV] Captcha: {tamanho[0]}x{tamanho[1]}px, {len(png)} bytes.")
+
+        captcha_texto = resolver_captcha_numerico(png, tamanho_esperado=self.CAPTCHA_TAMANHO)
+        print(f"[UniTV] Captcha lido pelo OCR: '{captcha_texto}'")
+
+        self._ultimo_captcha = (png, captcha_texto)
+
+        # Leitura com tamanho errado é erro certo: não gasta envio no servidor,
+        # só gera outro captcha.
+        if len(captcha_texto) != self.CAPTCHA_TAMANHO:
+            self._salvar_amostra("descartado")
+            raise ValueError(
+                f"OCR leu '{captcha_texto}' ({len(captcha_texto)} dígitos, "
+                f"esperado {self.CAPTCHA_TAMANHO})"
+            )
+
+        campo_captcha = self.driver.find_element(By.ID, "form_item_validateCode")
+        campo_captcha.clear()
+        campo_captcha.send_keys(captcha_texto)
+
+    def _login_deu_certo(self) -> bool:
+        try:
+            WebDriverWait(self.driver, self.TIMEOUT_CHECAGEM_LOGIN).until(
+                EC.presence_of_element_located((By.CLASS_NAME, "xxl-header-user-dropdown__header"))
+            )
+            return True
+        except TimeoutException:
+            return False
+
+    # --- navegação até a Account List ------------------------------------
+
+    def _na_tela_de_busca(self) -> bool:
+        """True se o campo de busca da Account List já está visível."""
+        try:
+            campos = self.driver.find_elements(By.ID, "form_item_keyword")
+            return bool(campos) and campos[0].is_displayed()
+        except StaleElementReferenceException:
+            return False
+
+    def _abrir_account_list(self) -> None:
+        LETRAS_MAIUSCULAS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        LETRAS_MINUSCULAS = "abcdefghijklmnopqrstuvwxyz"
+        xpath_account_list = (
+            f"//span[contains(translate(., '{LETRAS_MAIUSCULAS}', '{LETRAS_MINUSCULAS}'), 'account list')]"
+        )
+
+        itens = self.driver.find_elements(By.XPATH, xpath_account_list)
+        if not any(i.is_displayed() for i in itens):
+            sales_management = self.wait.until(
+                EC.presence_of_element_located(
+                    (By.XPATH, "//*[contains(@class, 'xxl-menu-submenu-title') and contains(., 'Sales Management')]")
+                )
+            )
+            sales_management.click()
+            print("[UniTV] Cliquei em Sales Management.")
+            time.sleep(0.6)
+
+        try:
+            account_list = self.wait.until(EC.element_to_be_clickable((By.XPATH, xpath_account_list)))
+            account_list.click()
+            print("[UniTV] Cliquei em Account List.")
+        except TimeoutException:
+            self.driver.save_screenshot("debug_account_list.png")
+            with open("debug_account_list.html", "w", encoding="utf-8") as f:
+                f.write(self.driver.page_source)
+            print("[UniTV] Não consegui clicar em Account List. Screenshot e HTML salvos "
+                  "(debug_account_list.png / debug_account_list.html).")
+            raise
+        except Exception as e:
+            print(f"[UniTV] Clique normal falhou ({type(e).__name__}), tentando via JavaScript...")
+            elemento = self.driver.find_element(By.XPATH, xpath_account_list)
+            self.driver.execute_script("arguments[0].click();", elemento)
+            print("[UniTV] Cliquei em Account List via JavaScript.")
+
+    # --- consulta ----------------------------------------------------------
+
+    def verificar_usuario(self, usuario: str) -> UsuarioInfo:
+        return self._com_relogin(self._verificar_usuario_uma_vez, usuario)
+
+    def _verificar_usuario_uma_vez(self, usuario: str) -> UsuarioInfo:
+        """Pesquisa primeiro em minúsculas (padrão do painel); se não achar e
+        a grafia digitada for diferente, tenta de novo com ela (a busca do
+        painel pode diferenciar maiúsculas de minúsculas)."""
+        termos = [usuario.lower()]
+        if usuario != usuario.lower():
+            termos.append(usuario)
+
+        info = UsuarioInfo(existe=False)
+        for termo in termos:
+            info = self._pesquisar_e_ler_usuario(usuario, termo)
+            if info.existe:
+                break
+        return info
+
+    def _resumo_linhas(self, limite: int = 3) -> str:
+        """Pra diagnóstico: o que a tabela mostrava quando o usuário não foi achado."""
+        try:
+            linhas = self.driver.find_elements(By.CSS_SELECTOR, "tr.ant-table-row")
+            resumo = [
+                [c.text.strip()[:25] for c in l.find_elements(By.CSS_SELECTOR, "td")][:9]
+                for l in linhas[:limite]
+            ]
+            return f"{len(linhas)} linha(s) na tabela; primeiras: {resumo}"
+        except WebDriverException:
+            return "(não consegui ler a tabela)"
+
+    def _pesquisar_e_ler_usuario(self, usuario: str, termo: str) -> UsuarioInfo:
+        if self._na_tela_de_busca():
+            print("[UniTV] Já estou na Account List, pulando o menu.")
+        else:
+            self._abrir_account_list()
+
+        campo_busca = self.wait.until(
+            EC.presence_of_element_located((By.ID, "form_item_keyword"))
+        )
+        print("[UniTV] Campo de busca encontrado.")
+
+        campo_busca.send_keys(Keys.CONTROL, "a")
+        campo_busca.send_keys(Keys.BACKSPACE)
+        campo_busca.send_keys(termo)
+        campo_busca.send_keys(Keys.RETURN)
+
+        buscar_usuario = self.wait.until(
+            EC.presence_of_element_located((By.CSS_SELECTOR, ".ant-btn.ant-btn-primary.mr-2"))
+        )
+        buscar_usuario.click()
+        print("[UniTV] Busca disparada, aguardando resultado da tabela...")
+
+        try:
+            textos_da_linha = self._aguardar_resultado_busca(usuario)
+        except TimeoutException:
+            self.driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+            self.driver.save_screenshot("debug_busca_usuario.png")
+            with open("debug_busca_usuario.html", "w", encoding="utf-8") as f:
+                f.write(self.driver.page_source)
+            print("[UniTV] spinners:", len(self.driver.find_elements(By.CSS_SELECTOR, ".ant-spin-spinning")),
+                  "| tabela vazia:", len(self.driver.find_elements(By.CSS_SELECTOR, ".ant-table-empty")),
+                  "| linhas:", len(self.driver.find_elements(By.CSS_SELECTOR, "tr.ant-table-row")))
+            print("[UniTV] A tabela não estabilizou a tempo. Screenshot e HTML salvos "
+                  "(debug_busca_usuario.png / debug_busca_usuario.html).")
+            raise
+
+        if textos_da_linha is None:
+            # Sessão caída também devolve tabela vazia: sem esta checagem o
+            # bot diria ao cliente que o usuário não existe.
+            if self._sessao_perdida():
+                raise SessaoPerdidaError("Painel derrubou a sessão durante a busca.")
+            print(f"[UniTV] Usuário não encontrado pesquisando {termo!r} "
+                  f"(resultado da busca não contém o usuário). {self._resumo_linhas()}")
+            return UsuarioInfo(existe=False)
+
+        nome_cliente = None
+        if len(textos_da_linha) > self.IDX_NOME_CLIENTE:
+            nome_cliente = textos_da_linha[self.IDX_NOME_CLIENTE] or None
+        print(f"[UniTV] Nome do cliente: {nome_cliente!r}")
+
+        if len(textos_da_linha) > self.IDX_DATA_EXPIRACAO:
+            data_texto = textos_da_linha[self.IDX_DATA_EXPIRACAO]
+        else:
+            data_texto = ""
+
+        if not data_texto:
+            print(f"[UniTV] Aviso: A coluna de data está vazia. Conteúdo da linha: {textos_da_linha}")
+            return UsuarioInfo(existe=True, data_expiracao=None, nome_cliente=nome_cliente)
+
+        try:
+            data_expiracao = datetime.strptime(data_texto, "%m/%d/%Y %H:%M:%S")
+            print(f"[UniTV] Usuário encontrado, expira em {data_expiracao}.")
+        except ValueError:
+            print(f"[UniTV] Erro ao ler a data '{data_texto}'. Conteúdo da linha: {textos_da_linha}")
+            data_expiracao = None
+
+        return UsuarioInfo(
+            existe=True,
+            data_expiracao=data_expiracao,
+            nome_cliente=nome_cliente,
+        )
+
+    # Posição das colunas na linha da Account List (a coluna 0 é o checkbox).
+    IDX_NOME_CLIENTE = 6      # "Buyer name"
+    IDX_DATA_EXPIRACAO = 8    # "Account expiration date"
+
+    def _textos_da_linha_do_usuario(self, usuario: str) -> list[str] | None:
+        try:
+            for linha in self.driver.find_elements(By.CSS_SELECTOR, "tr.ant-table-row"):
+                textos = []
+                for i, c in enumerate(linha.find_elements(By.CSS_SELECTOR, "td")):
+                    if i == self.IDX_NOME_CLIENTE:
+                        # O painel corta nomes longos com "..." na tela; o
+                        # textContent traz o nome inteiro.
+                        bruto = c.get_attribute("textContent") or c.text
+                        textos.append(" ".join(bruto.split()))
+                    else:
+                        textos.append(c.text.strip())
+                # A busca do painel ignora maiúsculas/minúsculas; a conferência
+                # da linha também precisa ignorar.
+                if usuario.lower() in (t.lower() for t in textos):
+                    return textos
+        except StaleElementReferenceException:
+            return None
+        return None
+
+    def _aguardar_resultado_busca(self, usuario: str) -> list[str] | None:
+        limite = time.monotonic() + self.TIMEOUT_BUSCA
+        assentada_desde = None
+
+        while time.monotonic() < limite:
+            textos = self._textos_da_linha_do_usuario(usuario)
+            if textos is not None:
+                return textos
+
+            carregando = self.driver.find_elements(By.CSS_SELECTOR, ".ant-table-wrapper .ant-spin-spinning")
+            vazia = self.driver.find_elements(By.CSS_SELECTOR, ".ant-table-empty, .ant-table-placeholder .ant-empty")
+            com_linhas = self.driver.find_elements(By.CSS_SELECTOR, "tr.ant-table-row")
+
+            if not carregando and (vazia or com_linhas):
+                if assentada_desde is None:
+                    assentada_desde = time.monotonic()
+                elif time.monotonic() - assentada_desde >= self.ESTABILIDADE_BUSCA:
+                    return None
+            else:
+                assentada_desde = None
+
+            time.sleep(0.3)
+
+        raise TimeoutException(f"Resultado da busca por '{usuario}' não estabilizou em {self.TIMEOUT_BUSCA}s.")
+
+    # --- pontos --------------------------------------------------------------
+    # Renovar por 1/3/6 meses gasta 1/3/6 pontos da conta de revenda.
+
+    MESES_PERMITIDOS = (1, 3, 6)
+
+    XPATH_PONTOS = '//*[@id="app"]/section/section/section/div[3]/div[2]/div[2]/div/div[2]/div/div/div[1]/span[2]'
+    # Fallback caso o XPath absoluto quebre numa atualização do painel.
+    CSS_PONTOS = "span.font-bold.text-base.text-primary"
+
+    def ler_pontos(self) -> int:
+        """Lê quantos pontos a conta de revenda tem agora (fica na Account List)."""
+        return self._com_relogin(self._ler_pontos_uma_vez)
+
+    def _ler_pontos_uma_vez(self) -> int:
+        if not self._na_tela_de_busca():
+            self._abrir_account_list()
+
+        def _achar(_driver):
+            for by, seletor in ((By.XPATH, self.XPATH_PONTOS), (By.CSS_SELECTOR, self.CSS_PONTOS)):
+                for el in self.driver.find_elements(by, seletor):
+                    texto = (el.get_attribute("textContent") or "").strip()
+                    if el.is_displayed() and texto.isdigit():
+                        return int(texto)
+            return False
+
+        try:
+            pontos = WebDriverWait(self.driver, self.TIMEOUT).until(_achar)
+        except TimeoutException:
+            self.driver.save_screenshot("debug_pontos.png")
+            print("[UniTV] Não achei o contador de pontos. Screenshot salvo (debug_pontos.png).")
+            raise
+        print(f"[UniTV] Pontos disponíveis: {pontos}")
+        return pontos
+
+    def tem_pontos_para(self, meses: int) -> tuple[bool, int]:
+        """(ok, pontos_atuais). Use ANTES de cobrar o cliente."""
+        if meses not in self.MESES_PERMITIDOS:
+            raise ValueError(f"Meses inválido: {meses}. Use {self.MESES_PERMITIDOS}.")
+        pontos = self.ler_pontos()
+        return pontos >= meses, pontos
+
+    # --- renovação ---------------------------------------------------------
+
+    # Troque pra True SÓ quando for liberar a renovação de verdade (o clique
+    # final em "Renew" ainda não foi mapeado/implementado).
+    CONFIRMAR_RENOVACAO = False
+
+    # Select "Account allocation of package duration" (quantidade de meses),
+    # localizado pelo rótulo do campo dentro do modal.
+    XPATH_SELETOR_MESES_POR_ROTULO = (
+        ".//div[contains(concat(' ', normalize-space(@class), ' '), ' ant-form-item ')]"
+        "[.//label[contains(normalize-space(.), 'Account allocation')]]"
+        "//div[contains(@class, 'ant-select-selector')]"
+    )
+    # Último recurso: XPath absoluto capturado do painel (span do valor "1Month").
+    XPATH_SELETOR_MESES_ABSOLUTO = (
+        '//*[@id="htmlRoot"]/body/div[5]/div/div[2]/div/div[2]/div[2]/div/div[1]/div/div/div[3]'
+        '/form/div/div[4]/div/div[2]/div/div/div/div/div/div/span[2]'
+    )
+
+    XPATH_MENU_RENEW = "//li[contains(@class,'ant-dropdown-menu-item')][.//span[normalize-space()='Renew service']]"
+
+    def renovar(self, usuario: str, dias: int = 30) -> bool:
+        meses = round(dias / 30)
+        if meses not in self.MESES_PERMITIDOS:
+            raise ValueError(f"Renovação de {dias} dias não corresponde a {self.MESES_PERMITIDOS} meses.")
+        return self._com_relogin(self._renovar_uma_vez, usuario, meses)
+
+    def _renovar_uma_vez(self, usuario: str, meses: int) -> bool:
+        # Confere os pontos de novo: entre o cliente pagar e a renovação, os
+        # pontos podem ter acabado (outra renovação, uso manual no painel).
+        pontos = self._ler_pontos_uma_vez()
+        if pontos < meses:
+            raise PontosInsuficientesError(pontos, meses)
+
+        # Busca o usuário (deixa a linha dele na tabela) e confirma que existe.
+        info = self._verificar_usuario_uma_vez(usuario)
+        if not info.existe:
+            raise RuntimeError(f"Usuário '{usuario}' não encontrado ao tentar renovar.")
+
+        self._abrir_menu_renovar(usuario)
+        self._escolher_meses(meses)
+
+        if not self.CONFIRMAR_RENOVACAO:
+            print(f"[UniTV] Modo seguro: formulário preenchido com {meses} mês(es), "
+                  "mas NÃO vou clicar em renovar. Fechando o modal.")
+            self._fechar_modal()
+            raise NotImplementedError("Clique final de renovação ainda desativado.")
+
+        # TODO: mapear o botão de confirmar do modal e clicar aqui; depois
+        # conferir que a nova data de expiração mudou antes de retornar True.
+        raise NotImplementedError("Clique final de renovação ainda não implementado.")
+
+    def _linha_do_usuario(self, usuario: str):
+        for linha in self.driver.find_elements(By.CSS_SELECTOR, "tr.ant-table-row"):
+            textos = [c.text.strip() for c in linha.find_elements(By.CSS_SELECTOR, "td")]
+            if usuario.lower() in (t.lower() for t in textos):
+                return linha
+        raise NoSuchElementException(f"Linha do usuário '{usuario}' não está na tabela.")
+
+    def _abrir_menu_renovar(self, usuario: str) -> None:
+        """Passa o mouse nos 3 pontinhos da linha do usuário e clica em 'Renew service'."""
+        linha = self._linha_do_usuario(usuario)
+        # Último <td> da linha = coluna de ações (td[13] no painel atual).
+        # Pega o botão dentro da linha em vez do XPath absoluto (tr[2]), que
+        # só vale se o usuário for a segunda linha.
+        botoes = linha.find_elements(By.CSS_SELECTOR, "td:last-child button.ant-btn-link")
+        if not botoes:
+            raise NoSuchElementException("Botão dos 3 pontinhos não encontrado na linha.")
+        # A coluna "Operate" tem 2 ícones (detalhes do usuário e "···"); os
+        # 3 pontinhos são o ÚLTIMO botão.
+        botao = botoes[-1]
+
+        # A tabela tem rolagem horizontal e a coluna "Operate" fica escondida
+        # à direita: rola todos os contêineres roláveis até o fim e traz o
+        # botão pro centro da tela antes de passar o mouse.
+        self.driver.execute_script(
+            """
+            const b = arguments[0];
+            let el = b.parentElement;
+            while (el) {
+                if (el.scrollWidth > el.clientWidth + 1 &&
+                    getComputedStyle(el).overflowX !== 'visible') {
+                    el.scrollLeft = el.scrollWidth;
+                }
+                el = el.parentElement;
+            }
+            b.scrollIntoView({block: 'center', inline: 'center'});
+            """,
+            botao,
+        )
+        time.sleep(0.4)
+
+        def _passar_mouse():
+            ActionChains(self.driver).move_to_element(botao).perform()
+            print("[UniTV] Mouse sobre os 3 pontinhos.")
+
+        _passar_mouse()
+        try:
+            item = WebDriverWait(self.driver, 5).until(
+                EC.visibility_of_element_located((By.XPATH, self.XPATH_MENU_RENEW))
+            )
+        except TimeoutException:
+            # Segunda tentativa: tira o mouse e volta (alguns hovers só
+            # disparam na entrada), e como último recurso clica no botão.
+            print("[UniTV] Menu não abriu no hover, tentando de novo...")
+            ActionChains(self.driver).move_by_offset(0, -60).perform()
+            time.sleep(0.3)
+            _passar_mouse()
+            try:
+                item = WebDriverWait(self.driver, 4).until(
+                    EC.visibility_of_element_located((By.XPATH, self.XPATH_MENU_RENEW))
+                )
+            except TimeoutException:
+                try:
+                    botao.click()
+                except WebDriverException:
+                    self.driver.execute_script("arguments[0].click();", botao)
+                try:
+                    item = WebDriverWait(self.driver, 4).until(
+                        EC.visibility_of_element_located((By.XPATH, self.XPATH_MENU_RENEW))
+                    )
+                except TimeoutException:
+                    self.driver.save_screenshot("debug_menu_renovar.png")
+                    with open("debug_menu_renovar.html", "w", encoding="utf-8") as f:
+                        f.write(self.driver.page_source)
+                    print("[UniTV] O menu 'Renew service' não apareceu. Screenshot e HTML salvos "
+                          "(debug_menu_renovar.png / debug_menu_renovar.html).")
+                    raise
+        try:
+            # Vai até o item com o mouse (o menu fecha se o mouse sair dele).
+            ActionChains(self.driver).move_to_element(item).click().perform()
+        except WebDriverException:
+            self.driver.execute_script("arguments[0].click();", item)
+        print("[UniTV] Cliquei em Renew service.")
+
+    def _debug_modal(self, nome: str) -> None:
+        """Guarda screenshot + HTML dos modais abertos pra diagnosticar."""
+        try:
+            self.driver.save_screenshot(f"{nome}.png")
+            html = self.driver.execute_script(
+                "return Array.from(document.querySelectorAll('.ant-modal-wrap, .ant-select-dropdown'))"
+                ".map(e => e.outerHTML).join('\n\n<!-- ======== -->\n\n');"
+            )
+            with open(f"{nome}.html", "w", encoding="utf-8") as f:
+                f.write(html or self.driver.page_source)
+            print(f"[UniTV] Debug salvo ({nome}.png / {nome}.html).")
+        except WebDriverException as e:
+            print(f"[UniTV] Não consegui salvar o debug do modal: {type(e).__name__}")
+
+    def _modal_renovacao(self):
+        """Modal de renovação aberto (o mais recente visível), já parado:
+        o Ant Design abre o modal com animação de zoom/fade e, durante ela,
+        os elementos de dentro ainda não são clicáveis."""
+        def _achar(_d):
+            modais = [m for m in self.driver.find_elements(By.CSS_SELECTOR, ".ant-modal") if m.is_displayed()]
+            return modais[-1] if modais else False
+
+        modal = WebDriverWait(self.driver, self.TIMEOUT).until(_achar)
+
+        anterior = None
+        limite = time.monotonic() + 3
+        while time.monotonic() < limite:
+            try:
+                r = modal.rect
+                atual = (round(r["x"]), round(r["y"]), round(r["width"]), round(r["height"]))
+            except StaleElementReferenceException:
+                modal = WebDriverWait(self.driver, self.TIMEOUT).until(_achar)
+                anterior = None
+                continue
+            if atual[2] > 0 and atual == anterior:
+                break  # mesma posição/tamanho em duas leituras seguidas
+            anterior = atual
+            time.sleep(0.15)
+        return modal
+
+    def _dropdown_aberto(self) -> bool:
+        for d in self.driver.find_elements(By.CSS_SELECTOR, ".ant-select-dropdown"):
+            if d.is_displayed() and "ant-select-dropdown-hidden" not in (d.get_attribute("class") or ""):
+                return True
+        return False
+
+    def _abrir_seletor(self, seletor) -> None:
+        """Abre o select do Ant Design. Ele abre no MOUSEDOWN, por isso o
+        último recurso dispara os eventos na mão (um .click() via JS não abre)."""
+        js_mouse = (
+            "const el = arguments[0];"
+            "for (const t of ['mousedown','mouseup','click'])"
+            "  el.dispatchEvent(new MouseEvent(t, {bubbles:true, cancelable:true, view:window}));"
+        )
+        self.driver.execute_script("arguments[0].scrollIntoView({block:'center'});", seletor)
+        time.sleep(0.2)
+
+        formas = (
+            ("click normal", lambda: seletor.click()),
+            ("ActionChains", lambda: ActionChains(self.driver).move_to_element(seletor).click().perform()),
+            ("eventos via JS", lambda: self.driver.execute_script(js_mouse, seletor)),
+        )
+        for nome, acao in formas:
+            try:
+                acao()
+            except WebDriverException as e:
+                print(f"[UniTV] Abrir seletor ({nome}) falhou: {type(e).__name__}")
+                continue
+            try:
+                WebDriverWait(self.driver, 1.5).until(lambda _d: self._dropdown_aberto())
+                print(f"[UniTV] Abri o seletor de meses ({nome}).")
+                return
+            except TimeoutException:
+                print(f"[UniTV] Seletor não abriu com {nome}, tentando outra forma...")
+        raise TimeoutException("Não consegui abrir o seletor de meses.")
+
+    def _escolher_meses(self, meses: int) -> None:
+        try:
+            self._escolher_meses_interno(meses)
+        except Exception:
+            self._debug_modal("debug_modal_renovacao")
+            raise
+
+    def _escolher_meses_interno(self, meses: int) -> None:
+        modal = self._modal_renovacao()
+        padrao = re.compile(rf"^\s*{meses}\s*month", re.IGNORECASE)
+
+        # O modal tem VÁRIOS selects com a mesma classe (Package name, Point
+        # type = "Monthly points" e o de meses = "1Month"), então classe e "contém
+        # month" não bastam. Acha o campo certo de 3 formas, da mais estável
+        # pra mais frágil. Só vale o que está visível.
+        def _achar_seletor(_d):
+            # 1) Pelo rótulo do campo ("Account allocation of package duration").
+            for s in modal.find_elements(By.XPATH, self.XPATH_SELETOR_MESES_POR_ROTULO):
+                if s.is_displayed():
+                    return s
+            # 2) Pelo texto: começa com número ("1Month", "3Months"). "Monthly
+            #    points" não casa porque não começa com número.
+            for s in modal.find_elements(By.CSS_SELECTOR, ".ant-select-selector"):
+                texto = s.get_attribute("textContent") or ""
+                if s.is_displayed() and re.match(r"^\s*\d+\s*months?", texto, re.IGNORECASE):
+                    return s
+            # 3) XPath absoluto (quebra se o painel mudar a estrutura da página).
+            for el in self.driver.find_elements(By.XPATH, self.XPATH_SELETOR_MESES_ABSOLUTO):
+                if el.is_displayed():
+                    return el
+            return False
+
+        seletor = WebDriverWait(self.driver, self.TIMEOUT).until(_achar_seletor)
+        self._abrir_seletor(seletor)
+
+        def _opcao(_d):
+            for o in self.driver.find_elements(By.CSS_SELECTOR, ".ant-select-dropdown .ant-select-item-option"):
+                titulo = o.get_attribute("title") or o.get_attribute("textContent") or ""
+                if o.is_displayed() and padrao.match(titulo):
+                    return o
+            return False
+
+        opcao = WebDriverWait(self.driver, self.TIMEOUT).until(_opcao)
+        try:
+            opcao.click()
+        except WebDriverException:
+            self.driver.execute_script("arguments[0].click();", opcao)
+
+        # Confirma que o campo mostra mesmo o valor escolhido.
+        def _selecionado(_d):
+            itens = modal.find_elements(By.CSS_SELECTOR, ".ant-select-selection-item")
+            return any(padrao.match(i.get_attribute("title") or i.text or "") for i in itens)
+
+        WebDriverWait(self.driver, 5).until(_selecionado)
+        print(f"[UniTV] Selecionei {meses} mês(es).")
+
+    def _fechar_modal(self) -> None:
+        try:
+            ActionChains(self.driver).send_keys(Keys.ESCAPE).perform()
+            time.sleep(0.3)
+        except WebDriverException:
+            pass
