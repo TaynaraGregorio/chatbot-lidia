@@ -1,3 +1,4 @@
+import "./env.js";
 import axios from "axios";
 
 const PYTHON_API_URL = process.env.PYTHON_API_URL || "http://127.0.0.1:5000";
@@ -75,17 +76,48 @@ export async function expirarPagamento(pagamentoId) {
 
 /**
  * Pede pra API Python renovar o plano de um pagamento aprovado.
- * Retorna { renovado: true, data_expiracao } ou
- *         { renovado: false, motivo: "nao_implementado" }.
+ * Retorna { renovado: true, data_expiracao } (ou ja_renovado: true se o
+ * pagamento já tinha sido renovado antes).
  *
- * Timeout de 90s pelo mesmo motivo da consulta (Selenium + fila do lock).
+ * Timeout alto porque o painel tem um lock: se dois clientes pagarem quase
+ * juntos, a segunda renovação espera a primeira terminar (Selenium). Um
+ * timeout curto aqui faria o bot avisar "falhou" enquanto a API ainda estaria
+ * renovando de verdade.
  * É seguro chamar mais de uma vez: a API só renova uma vez por pagamento.
  */
 export async function renovarPlano(pagamentoId) {
   const resposta = await axios.post(
     `${PYTHON_API_URL}/renovar`,
     { pagamento_id: pagamentoId },
-    { timeout: 90_000 }
+    { timeout: 300_000 }
   );
   return resposta.data;
+}
+
+/**
+ * Pagamentos aprovados que ainda não foram renovados no painel.
+ * Usado pelo alerta periódico ao admin (ver verificarPendencias em index.js).
+ *
+ * Retorna [{ id, painel, usuario, valor, dias, contato, status,
+ *            criado_em, atualizado_em, renovado, renovado_em }, ...].
+ * Timeout curto: é uma leitura do SQLite, não envolve Selenium.
+ */
+export async function listarPagamentosPendentes() {
+  const resposta = await axios.get(`${PYTHON_API_URL}/pagamentos/pendentes`, {
+    timeout: 15_000,
+  });
+  return resposta.data.pendentes;
+}
+
+/**
+ * Marca que o admin já foi avisado sobre um pagamento.
+ * Faz o pagamento sair da lista de pendentes de vez (sobrevive a restart),
+ * sem apagar o registro de que o cliente pagou. Idempotente.
+ */
+export async function marcarPagamentoAlertado(pagamentoId) {
+  await axios.post(
+    `${PYTHON_API_URL}/pagamentos/${encodeURIComponent(pagamentoId)}/alerta`,
+    {},
+    { timeout: 15_000 }
+  );
 }

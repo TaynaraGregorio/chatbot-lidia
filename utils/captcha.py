@@ -9,13 +9,50 @@ várias versões da imagem, lê cada uma com o Tesseract e VOTA na leitura mais
 frequente, preferindo as que têm o número de dígitos esperado.
 """
 import io
+import os
 import re
+import shutil
 from collections import Counter
 
 import pytesseract
 from PIL import Image, ImageChops, ImageFilter, ImageOps
 
-pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+
+def _achar_tesseract() -> str | None:
+    """Localiza o executável do Tesseract de forma portátil.
+
+    Ordem de preferência:
+      1. variável de ambiente TESSERACT_CMD (caminho completo)
+      2. "tesseract" no PATH (Linux/Docker/macOS e Windows configurado)
+      3. caminhos padrão do instalador no Windows
+
+    Assim o mesmo código roda no Windows local e numa VM/container Linux.
+    """
+    candidatos: list[str] = []
+    if os.environ.get("TESSERACT_CMD"):
+        candidatos.append(os.environ["TESSERACT_CMD"])
+    no_path = shutil.which("tesseract")
+    if no_path:
+        candidatos.append(no_path)
+    if os.name == "nt":
+        candidatos += [
+            r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+            r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+        ]
+
+    for caminho in candidatos:
+        if caminho and os.path.isfile(caminho):
+            return caminho
+    return None
+
+
+TESSERACT_BIN = _achar_tesseract()
+if TESSERACT_BIN:
+    pytesseract.pytesseract.tesseract_cmd = TESSERACT_BIN
+else:
+    print("[OCR] AVISO: Tesseract não encontrado. Instale o programa "
+          "(veja README.md) ou defina a variável TESSERACT_CMD com o "
+          "caminho do executável.")
 
 FATOR_ESCALA = 3        # aumenta a imagem (Tesseract lê melhor imagens maiores)
 MARGEM = 20             # borda branca em volta (Tesseract erra com texto colado na borda)
@@ -104,6 +141,11 @@ def _variantes(rgb: Image.Image):
 
 
 def _ler(img: Image.Image, psm: int) -> str:
+    if not TESSERACT_BIN:
+        raise RuntimeError(
+            "Tesseract não encontrado: instale o tesseract-ocr no sistema ou "
+            "defina TESSERACT_CMD apontando para o executável."
+        )
     cfg = f"--psm {psm} -c tessedit_char_whitelist=0123456789"
     texto = pytesseract.image_to_string(img, config=cfg)
     return re.sub(r"\D", "", texto)

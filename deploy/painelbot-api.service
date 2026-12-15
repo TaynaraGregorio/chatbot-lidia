@@ -1,0 +1,27 @@
+[Unit]
+Description=ChatBot Lidiane - API Python (Flask + Selenium)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=painelbot
+Group=painelbot
+WorkingDirectory=/opt/chatbot
+EnvironmentFile=/opt/chatbot/.env
+# Caminhos persistente e ajustes de Linux (Chromium do sistema)
+Environment=API_HOST=127.0.0.1
+Environment=API_PORT=5000
+Environment=HEADLESS=true
+Environment=CHROME_BIN=/usr/bin/chromium
+Environment=CHROMEDRIVER_PATH=/usr/bin/chromedriver
+Environment=PERFIS_DIR=/opt/chatbot/data/perfis
+Environment=PAGAMENTOS_DB=/opt/chatbot/data/pagamentos.db
+ExecStart=/opt/chatbot/.venv/bin/python api.py
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -62,7 +62,7 @@ class PainelUniTV(PainelBase):
     # o formulário (tamanho errado). Por isso o limite de tentativas é maior.
     MAX_TENTATIVAS_CAPTCHA = 12
     CAPTCHA_TAMANHO = 4            # nº de dígitos do captcha (confira no debug_captcha.png)
-    SALVAR_AMOSTRAS_CAPTCHA = True  # grava imagens rotuladas pra calibrar o OCR
+    SALVAR_AMOSTRAS_CAPTCHA = False  # grava imagens rotuladas pra calibrar o OCR
     DIR_AMOSTRAS_CAPTCHA = "captchas_amostras"
 
     TIMEOUT_CHECAGEM_LOGIN = 10
@@ -180,6 +180,12 @@ class PainelUniTV(PainelBase):
         try:
             return acao(*args, **kwargs)
         except (SessaoPerdidaError, TimeoutException, NoSuchElementException) as e:
+            # Depois do clique em Confirm, repetir a ação poderia renovar duas
+            # vezes e gastar dois pontos. Melhor parar e avisar o admin.
+            if getattr(self, "_nao_repetir_renovacao", False):
+                print("[UniTV] Sessão caiu durante/logo após a renovação — NÃO vou "
+                      "repetir para não renovar duas vezes.")
+                raise
             if not isinstance(e, SessaoPerdidaError) and not self._sessao_perdida():
                 raise  # falha por outro motivo, não é sessão
             print("[UniTV] Sessão perdida durante o uso — refazendo login e tentando de novo...")
@@ -629,9 +635,11 @@ class PainelUniTV(PainelBase):
 
     # --- renovação ---------------------------------------------------------
 
-    # Troque pra True SÓ quando for liberar a renovação de verdade (o clique
-    # final em "Renew" ainda não foi mapeado/implementado).
-    CONFIRMAR_RENOVACAO = False
+    # Chave geral da renovação de verdade.
+    #   True  = clica em "Confirm" no modal e renova de fato (gasta pontos).
+    #   False = só preenche o formulário e fecha o modal, sem renovar —
+    #           útil para ensaiar a navegação sem gastar pontos.
+    CONFIRMAR_RENOVACAO = True
 
     # Select "Account allocation of package duration" (quantidade de meses),
     # localizado pelo rótulo do campo dentro do modal.
@@ -648,13 +656,66 @@ class PainelUniTV(PainelBase):
 
     XPATH_MENU_RENEW = "//li[contains(@class,'ant-dropdown-menu-item')][.//span[normalize-space()='Renew service']]"
 
+    # Botão "Confirm" do modal de renovação (<button class="ant-btn
+    # ant-btn-primary mr-2"><span>Confirm</span></button>).
+    #
+    # A busca principal é pelo TEXTO, dentro do modal. O XPath absoluto
+    # capturado no painel fica só como último recurso: ele depende da posição
+    # (body/div[5], button[2]) e quebra se qualquer div for adicionada.
+    XPATH_BOTAO_CONFIRMAR = ".//button[.//span[normalize-space()='Confirm']]"
+    # Reserva: botão primário habilitado dentro do modal (o "Cancel" padrão
+    # não é primário). A classe é a mesma do botão de busca da listagem, por
+    # isso só é usada DENTRO do modal.
+    XPATH_BOTAO_CONFIRMAR_PRIMARIO = (
+        ".//button[contains(concat(' ', normalize-space(@class), ' '), ' ant-btn-primary ')"
+        " and not(@disabled) and not(contains(@class, 'ant-btn-dangerous'))]"
+    )
+    XPATH_BOTAO_CONFIRMAR_ABSOLUTO = (
+        '//*[@id="htmlRoot"]/body/div[5]/div/div[2]/div/div[2]/div[2]/div/div[1]/div/div/div[3]'
+        '/form/div/div[6]/div/div/div/div/div/button[2]'
+    )
+
+    # Depois do "Confirm" o painel abre um SEGUNDO diálogo (Modal.confirm do
+    # Ant Design) com "OK" — é ESSE clique que efetiva a renovação.
+    XPATH_BOTAO_OK = ".//button[.//span[normalize-space()='OK']]"
+    XPATH_BOTAO_OK_CONFIRM = (
+        ".//div[contains(@class,'ant-modal-confirm-btns')]"
+        "//button[contains(@class,'ant-btn-primary') and not(@disabled)]"
+    )
+    XPATH_BOTAO_OK_ABSOLUTO = (
+        '//*[@id="htmlRoot"]/body/div[5]/div/div/div/div[2]/div/div[2]/button[2]'
+    )
+
+    # Depois do OK aparece o aviso "Operation Tips" ("submission is
+    # successful... entrará em vigor em 5 minutos"), com o botão "got it".
+    # É a prova de que o painel ACEITOU a renovação, mesmo que a data só
+    # atualize alguns minutos depois.
+    XPATH_BOTAO_GOT_IT = (
+        ".//button[contains(translate(normalize-space(.), "
+        "'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'got it')]"
+    )
+    XPATH_BOTAO_GOT_IT_ABSOLUTO = (
+        '//*[@id="htmlRoot"]/body/div[4]/div/div[2]/div/div[2]/div/div/div[2]/button'
+    )
+
     def renovar(self, usuario: str, dias: int = 30) -> bool:
         meses = round(dias / 30)
         if meses not in self.MESES_PERMITIDOS:
             raise ValueError(f"Renovação de {dias} dias não corresponde a {self.MESES_PERMITIDOS} meses.")
-        return self._com_relogin(self._renovar_uma_vez, usuario, meses)
+        try:
+            return self._com_relogin(self._renovar_uma_vez, usuario, meses)
+        finally:
+            # Some com a trava de "não repetir" assim que a renovação termina
+            # (com sucesso ou erro), pra não afetar as próximas operações.
+            self._nao_repetir_renovacao = False
 
     def _renovar_uma_vez(self, usuario: str, meses: int) -> bool:
+        self._nao_repetir_renovacao = False
+        # O painel às vezes só atualiza o vencimento alguns minutos depois,
+        # mas mostra o aviso "Operation Tips" na hora. Guardamos se ele
+        # confirmou explicitamente, para não reportar falha nesse caso.
+        self._renovacao_aceita_pelo_painel = False
+
         # Confere os pontos de novo: entre o cliente pagar e a renovação, os
         # pontos podem ter acabado (outra renovação, uso manual no painel).
         pontos = self._ler_pontos_uma_vez()
@@ -665,6 +726,7 @@ class PainelUniTV(PainelBase):
         info = self._verificar_usuario_uma_vez(usuario)
         if not info.existe:
             raise RuntimeError(f"Usuário '{usuario}' não encontrado ao tentar renovar.")
+        data_antiga = info.data_expiracao
 
         self._abrir_menu_renovar(usuario)
         self._escolher_meses(meses)
@@ -672,12 +734,79 @@ class PainelUniTV(PainelBase):
         if not self.CONFIRMAR_RENOVACAO:
             print(f"[UniTV] Modo seguro: formulário preenchido com {meses} mês(es), "
                   "mas NÃO vou clicar em renovar. Fechando o modal.")
-            self._fechar_modal()
-            raise NotImplementedError("Clique final de renovação ainda desativado.")
+            try:
+                # Confere que o botão Confirm é encontrável (valida o seletor)
+                # sem clicar e sem gastar ponto.
+                modal = self._modal_renovacao()
+                self._localizar_botao_confirmar(modal)
+                print("[UniTV] Botão Confirm localizado — modo seguro, não cliquei.")
+            finally:
+                self._fechar_modal()
+            raise NotImplementedError("Clique final de renovação desativado (CONFIRMAR_RENOVACAO=False).")
 
-        # TODO: mapear o botão de confirmar do modal e clicar aqui; depois
-        # conferir que a nova data de expiração mudou antes de retornar True.
-        raise NotImplementedError("Clique final de renovação ainda não implementado.")
+        # Clique final: é o que renova de fato. A partir daqui, uma queda de
+        # sessão não pode mais provocar uma segunda tentativa (ver _com_relogin).
+        self._nao_repetir_renovacao = True
+        self._confirmar_renovacao()
+
+        # Prova de que renovou: a data de vencimento tem que ter avançado.
+        # Sem essa conferência, um clique que "não pegou" passaria como sucesso
+        # e o cliente pagaria por nada.
+        #
+        # A tabela pode demorar alguns segundos pra refletir a renovação, então
+        # releio até 3 vezes antes de considerar que não renovou (evita alarme
+        # falso e pagamento pendente à toa).
+        info_nova = None
+        for tentativa in range(1, 4):
+            try:
+                info_nova = self._verificar_usuario_uma_vez(usuario)
+            except (TimeoutException, NoSuchElementException) as e:
+                if tentativa == 3:
+                    raise
+                print(f"[UniTV] Não consegui reler o painel ({type(e).__name__}); "
+                      "tentando de novo em 2s...")
+                time.sleep(2)
+                continue
+            if not info_nova.existe:
+                if tentativa < 3:
+                    print("[UniTV] Usuário não apareceu na busca; tentando de novo...")
+                    time.sleep(2)
+                    continue
+                raise RuntimeError(
+                    f"Renovação enviada, mas o usuário '{usuario}' não apareceu na busca "
+                    "para conferir a nova data. Verifique no painel."
+                )
+
+            if not data_antiga or not info_nova.data_expiracao:
+                break
+            if info_nova.data_expiracao > data_antiga:
+                break
+            if tentativa < 3:
+                print(f"[UniTV] Vencimento ainda é {info_nova.data_expiracao:%d/%m/%Y}; "
+                      "o painel pode estar atualizando, relendo em 2s...")
+                time.sleep(2)
+
+        if data_antiga and info_nova.data_expiracao:
+            if info_nova.data_expiracao <= data_antiga:
+                if getattr(self, "_renovacao_aceita_pelo_painel", False):
+                    # O painel já disse "submission is successful... entrará
+                    # em vigor em 5 minutos". A tabela pode demorar a refletir
+                    # isso, então não é falha: é só o atraso do painel.
+                    print(f"[UniTV] Painel aceitou a renovação, mas o vencimento "
+                          f"ainda mostra {info_nova.data_expiracao:%d/%m/%Y} "
+                          "(pode levar até 5 minutos para atualizar). "
+                          "Considerando renovado.")
+                    return True
+                print(f"[UniTV] Renovação NÃO confirmada: vencimento continua "
+                      f"{data_antiga:%d/%m/%Y} (esperado algo depois desta data).")
+                return False
+            print(f"[UniTV] Renovação confirmada: vencimento "
+                  f"{data_antiga:%d/%m/%Y} -> {info_nova.data_expiracao:%d/%m/%Y}.")
+        else:
+            print("[UniTV] Painel confirmou a renovação, mas não consegui comparar "
+                  "as datas (vencimento ilegível antes ou depois).")
+
+        return True
 
     def _linha_do_usuario(self, usuario: str):
         for linha in self.driver.find_elements(By.CSS_SELECTOR, "tr.ant-table-row"):
@@ -893,6 +1022,253 @@ class PainelUniTV(PainelBase):
 
         WebDriverWait(self.driver, 5).until(_selecionado)
         print(f"[UniTV] Selecionei {meses} mês(es).")
+
+        # O dropdown precisa fechar antes do clique em Confirm: enquanto estiver
+        # aberto, a lista flutua por cima e pode interceptar o clique. O ESC é
+        # capturado pelo Select (fecha só a lista, não o modal).
+        try:
+            WebDriverWait(self.driver, 3).until(lambda _d: not self._dropdown_aberto())
+        except TimeoutException:
+            print("[UniTV] Dropdown de meses continuou aberto; fechando com ESC.")
+            ActionChains(self.driver).send_keys(Keys.ESCAPE).perform()
+            WebDriverWait(self.driver, 3).until(lambda _d: not self._dropdown_aberto())
+
+    # --- clique final da renovação ------------------------------------------
+
+    def _localizar_botao_confirmar(self, modal):
+        """Acha o botão 'Confirm' do modal de renovação.
+
+        Ordem: pelo texto (estável), pelo botão primário do modal e, por
+        último, o XPath absoluto capturado do painel (quebradiço).
+        """
+        tentativas = (
+            ("texto 'Confirm'", self.XPATH_BOTAO_CONFIRMAR),
+            ("botão primário do modal", self.XPATH_BOTAO_CONFIRMAR_PRIMARIO),
+        )
+        for nome, xpath in tentativas:
+            for el in modal.find_elements(By.XPATH, xpath):
+                if el.is_displayed() and el.is_enabled():
+                    print(f"[UniTV] Botão de confirmar encontrado por {nome}.")
+                    return el
+
+        for el in self.driver.find_elements(By.XPATH, self.XPATH_BOTAO_CONFIRMAR_ABSOLUTO):
+            if el.is_displayed() and el.is_enabled():
+                print("[UniTV] Botão de confirmar encontrado pelo XPath absoluto "
+                      "(último recurso — confira se o painel não mudou de layout).")
+                return el
+
+        self._debug_modal("debug_confirmar_renovacao")
+        raise NoSuchElementException(
+            "Botão 'Confirm' da renovação não encontrado (debug salvo em "
+            "debug_confirmar_renovacao.png/.html)."
+        )
+
+    def _clicar_botao(self, botao, descricao: str) -> None:
+        """Clica num botão com as 3 formas usuais (normal, mouse, JS)."""
+        # O modal pode ter rolagem; garante o botão na área visível antes.
+        self.driver.execute_script(
+            "arguments[0].scrollIntoView({block:'center', inline:'center'});", botao
+        )
+        time.sleep(0.2)
+
+        formas = (
+            ("click normal", lambda: botao.click()),
+            ("ActionChains",
+             lambda: ActionChains(self.driver).move_to_element(botao).click().perform()),
+            ("via JavaScript",
+             lambda: self.driver.execute_script("arguments[0].click();", botao)),
+        )
+        for nome, acao in formas:
+            try:
+                acao()
+                print(f"[UniTV] Cliquei em {descricao} ({nome}).")
+                return
+            except WebDriverException as e:
+                print(f"[UniTV] Clique em {descricao} ({nome}) falhou: {type(e).__name__}")
+        self._debug_modal("debug_confirmar_renovacao")
+        raise RuntimeError(f"Não consegui clicar no botão {descricao} da renovação.")
+
+    def _localizar_botao_ok(self):
+        """Acha o 'OK' do segundo diálogo, se ele estiver na tela."""
+        # 1) Diálogo de confirmação do Ant Design (o caso normal).
+        for modal in self.driver.find_elements(By.CSS_SELECTOR, ".ant-modal-confirm"):
+            if not modal.is_displayed():
+                continue
+            for xpath in (self.XPATH_BOTAO_OK, self.XPATH_BOTAO_OK_CONFIRM):
+                for el in modal.find_elements(By.XPATH, xpath):
+                    if el.is_displayed() and el.is_enabled():
+                        return el
+
+        # 2) Qualquer modal visível com um botão "OK" (variação do painel).
+        for modal in self.driver.find_elements(By.CSS_SELECTOR, ".ant-modal"):
+            if not modal.is_displayed():
+                continue
+            for el in modal.find_elements(By.XPATH, self.XPATH_BOTAO_OK):
+                if el.is_displayed() and el.is_enabled():
+                    return el
+
+        # 3) XPath absoluto capturado no painel (quebradiço, último recurso).
+        for el in self.driver.find_elements(By.XPATH, self.XPATH_BOTAO_OK_ABSOLUTO):
+            if el.is_displayed() and el.is_enabled():
+                return el
+        return False
+
+    def _localizar_botao_got_it(self):
+        """Acha o "got it" do aviso "Operation Tips", se ele estiver na tela."""
+        # 1) Botão com texto "got it" dentro de um modal visível.
+        for modal in self.driver.find_elements(By.CSS_SELECTOR, ".ant-modal"):
+            if not modal.is_displayed():
+                continue
+            for el in modal.find_elements(By.XPATH, self.XPATH_BOTAO_GOT_IT):
+                if el.is_displayed() and el.is_enabled():
+                    return el
+
+        # 2) Qualquer botão "got it" visível na página.
+        for el in self.driver.find_elements(By.XPATH, self.XPATH_BOTAO_GOT_IT):
+            if el.is_displayed() and el.is_enabled():
+                return el
+
+        # 3) XPath absoluto capturado no painel (quebradiço, último recurso).
+        for el in self.driver.find_elements(By.XPATH, self.XPATH_BOTAO_GOT_IT_ABSOLUTO):
+            if el.is_displayed() and el.is_enabled():
+                return el
+        return False
+
+    def _aviso_operacao_visivel(self) -> bool:
+        """True se o modal "Operation Tips" (confirmação final) está aberto.
+
+        O texto "entrará em vigor em 5 minutos" só aparece quando o painel
+        JÁ ACEITOU a renovação — é a prova de sucesso mesmo que a data da
+        tabela demore alguns minutos para mudar.
+        """
+        marcadores = ("operation tips", "entrará em vigor", "entrara em vigor")
+        for modal in self.driver.find_elements(By.CSS_SELECTOR, ".ant-modal"):
+            if not modal.is_displayed():
+                continue
+            texto = (modal.text or "").lower()
+            if any(m in texto for m in marcadores):
+                return True
+        return False
+
+    def _esperar_modais_fecharem(self, segundos: int = 5) -> None:
+        try:
+            WebDriverWait(self.driver, segundos).until(
+                lambda _d: not any(
+                    m.is_displayed()
+                    for m in self.driver.find_elements(By.CSS_SELECTOR, ".ant-modal")
+                )
+            )
+        except TimeoutException:
+            print("[UniTV] Modal ainda aberto depois do clique; seguindo mesmo assim.")
+
+    def _confirmar_ok_se_aparecer(self) -> None:
+        """O Confirm abre um segundo diálogo com OK; se aparecer, clica.
+
+        Alguns painéis/versões confirmam direto, então a ausência do OK não
+        é erro — quem decide se renovou é a checagem da data no final.
+        """
+        def _ok_ou_sucesso(_d):
+            botao = self._localizar_botao_ok()
+            if botao:
+                return botao
+            # Sem segundo diálogo, o painel pode já ter mostrado o sucesso.
+            if any(e.is_displayed() for e in self.driver.find_elements(
+                    By.CSS_SELECTOR, ".ant-message-success, .ant-notification-notice-success")):
+                return "sucesso"
+            return False
+
+        try:
+            resultado = WebDriverWait(self.driver, self.TIMEOUT).until(_ok_ou_sucesso)
+        except TimeoutException:
+            print("[UniTV] Nenhum diálogo de OK apareceu depois do Confirm; seguindo.")
+            return
+        if resultado == "sucesso":
+            print("[UniTV] Painel confirmou direto, sem segundo diálogo.")
+            return
+        print("[UniTV] Segundo diálogo de confirmação apareceu; clicando em OK.")
+        self._clicar_botao(resultado, "OK")
+
+    def _confirmar_renovacao(self) -> None:
+        """Clica em Confirm, no OK do segundo diálogo e no "got it" final.
+
+        Levanta erro se o painel recusar.
+        """
+        modal = self._modal_renovacao()
+        botao = self._localizar_botao_confirmar(modal)
+        self._clicar_botao(botao, "Confirm")
+
+        # Só depois do OK a renovação é efetivada de fato.
+        self._confirmar_ok_se_aparecer()
+
+        self._aguardar_resultado_renovacao()
+
+    def _aguardar_resultado_renovacao(self) -> None:
+        """Espera o painel responder ao Confirm/OK.
+
+        Retorna quando o painel confirma a renovação, nesta ordem:
+        (a) aparece o aviso "Operation Tips" com o botão "got it"
+            (é a confirmação final; clicamos nele para fechar),
+        (b) aparece um toast de sucesso,
+        (c) o modal fecha sem erro.
+        Levanta RuntimeError se o painel mostrar erro.
+        """
+        limite = time.monotonic() + self.TIMEOUT
+        seletores_erro = (
+            ".ant-message-error, .ant-notification-notice-error, "
+            ".ant-form-item-explain-error, .ant-modal .ant-alert-error"
+        )
+
+        while time.monotonic() < limite:
+            # (a) "Operation Tips" + "got it": o painel aceitou a renovação.
+            # Clicar no got it fecha o aviso, mas mesmo que o clique falhe a
+            # renovação já foi aceita — não podemos reportar falha por causa
+            # de um modal que ficou aberto.
+            botao_got_it = self._localizar_botao_got_it()
+            if botao_got_it or self._aviso_operacao_visivel():
+                print("[UniTV] Aviso 'Operation Tips' apareceu — painel aceitou a renovação.")
+                self._renovacao_aceita_pelo_painel = True
+                if botao_got_it:
+                    try:
+                        self._clicar_botao(botao_got_it, "got it")
+                    except (WebDriverException, RuntimeError) as e:
+                        print(f"[UniTV] Não consegui clicar em got it "
+                              f"({type(e).__name__}); a renovação já foi aceita, seguindo.")
+                        try:
+                            ActionChains(self.driver).send_keys(Keys.ESCAPE).perform()
+                        except WebDriverException:
+                            pass
+                self._esperar_modais_fecharem()
+                return
+
+            # (b) Toast de sucesso (alguns painéis confirmam sem o got it).
+            for seletor in (".ant-message-success", ".ant-notification-notice-success"):
+                if any(e.is_displayed() for e in self.driver.find_elements(By.CSS_SELECTOR, seletor)):
+                    print("[UniTV] Painel confirmou a renovação (mensagem de sucesso).")
+                    self._renovacao_aceita_pelo_painel = True
+                    self._esperar_modais_fecharem()
+                    return
+
+            erros = [
+                e.text.strip()
+                for e in self.driver.find_elements(By.CSS_SELECTOR, seletores_erro)
+                if e.is_displayed() and e.text.strip()
+            ]
+            if erros:
+                self._debug_modal("debug_confirmar_renovacao")
+                raise RuntimeError(f"O painel recusou a renovação: {erros[0]}")
+
+            # (c) Nenhum modal aberto: o painel já processou.
+            if not any(m.is_displayed() for m in self.driver.find_elements(By.CSS_SELECTOR, ".ant-modal")):
+                print("[UniTV] Modal fechou após o Confirm; conferindo a data no painel.")
+                return
+
+            time.sleep(0.25)
+
+        self._debug_modal("debug_confirmar_renovacao")
+        raise TimeoutException(
+            "Não vi confirmação nem erro do painel depois de clicar em Confirm "
+            "(debug salvo em debug_confirmar_renovacao.png/.html)."
+        )
 
     def _fechar_modal(self) -> None:
         try:

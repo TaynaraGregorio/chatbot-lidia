@@ -1,0 +1,22 @@
+[Unit]
+Description=ChatBot Lidiane - Bot WhatsApp (Node/Baileys)
+After=network-online.target painelbot-api.service
+Wants=network-online.target
+Requires=painelbot-api.service
+
+[Service]
+Type=simple
+User=painelbot
+Group=painelbot
+WorkingDirectory=/opt/chatbot/whatsapp-bot
+EnvironmentFile=/opt/chatbot/.env
+Environment=PYTHON_API_URL=http://127.0.0.1:5000
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node src/index.js
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

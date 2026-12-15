@@ -67,12 +67,17 @@ class _RespostaFalsa:
 class _PainelFalso:
     """Substitui o PainelUniTV nos testes da API (sem Selenium)."""
 
+    MESES_PERMITIDOS = (1, 3, 6)
+
     def __init__(self, renovar_impl=None):
         self.chamadas_renovar = []
         self._renovar_impl = renovar_impl
 
     def garantir_login(self):
         pass
+
+    def ler_pontos(self):
+        return 99
 
     def renovar(self, usuario, dias=30):
         self.chamadas_renovar.append((usuario, dias))
@@ -154,11 +159,13 @@ class TestApi(_BaseTeste):
     # -- criar --------------------------------------------------------
 
     def test_criar_pagamento(self):
+        self._painel()
         pix = Pagamento(id="123456", status="pending", valor=config.PRECO_RENOVACAO,
                         qr_code="0002...", qr_code_base64=_PNG_1X1)
         with patch.object(self.api.gateway, "criar_pix", return_value=pix) as criar:
             r = self.cliente.post("/pagamento/criar",
-                                  json={"painel": "unitv", "usuario": "abc12345", "contato": "5531@s.whatsapp.net"})
+                                  json={"painel": "unitv", "usuario": "abc12345", "meses": 1,
+                                        "contato": "5531@s.whatsapp.net"})
         self.assertEqual(r.status_code, 200)
         dados = r.get_json()
         self.assertEqual(dados["pagamento_id"], "123456")
@@ -170,9 +177,10 @@ class TestApi(_BaseTeste):
         self.assertEqual(reg["contato"], "5531@s.whatsapp.net")
 
     def test_criar_ignora_valor_enviado_pelo_cliente(self):
+        self._painel()
         pix = Pagamento(id="1", status="pending", valor=config.PRECO_RENOVACAO, qr_code="0002")
         with patch.object(self.api.gateway, "criar_pix", return_value=pix) as criar:
-            self.cliente.post("/pagamento/criar", json={"painel": "unitv", "usuario": "abc12345", "valor": 0.01})
+            self.cliente.post("/pagamento/criar", json={"painel": "unitv", "usuario": "abc12345", "meses": 1, "valor": 0.01})
         self.assertEqual(criar.call_args.kwargs["valor"], config.PRECO_RENOVACAO)
 
     def test_criar_rejeita_usuario_curto_ou_invalido(self):
@@ -181,8 +189,9 @@ class TestApi(_BaseTeste):
             self.assertEqual(r.status_code, 400, usuario)
 
     def test_criar_erro_do_provedor(self):
+        self._painel()
         with patch.object(self.api.gateway, "criar_pix", side_effect=ErroPagamento("boom")):
-            r = self.cliente.post("/pagamento/criar", json={"painel": "unitv", "usuario": "abc12345"})
+            r = self.cliente.post("/pagamento/criar", json={"painel": "unitv", "usuario": "abc12345", "meses": 1})
         self.assertEqual(r.status_code, 502)
 
     # -- status -------------------------------------------------------
@@ -257,16 +266,25 @@ class TestApi(_BaseTeste):
         self.assertEqual(painel.chamadas_renovar, [("abc12345", 30)])  # só UMA vez
         self.assertEqual(registro.obter("123456")["renovado"], 1)
 
-    def test_renovar_nao_implementado_nao_perde_o_pagamento(self):
-        def nao_impl(usuario, dias):
-            raise NotImplementedError()
-        self._painel(renovar_impl=nao_impl)
+    def test_renovar_ja_renovado_nao_reconsulta_o_picpay(self):
+        # O link já pago é apagado pelo PicPay; a segunda chamada não pode
+        # depender dele para responder.
+        self._registrar_pagamento()
+        registro.marcar_renovado("123456")
+        with patch.object(self.api.gateway, "consultar") as consultar:
+            r = self.cliente.post("/renovar", json={"pagamento_id": "123456"})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.get_json()["ja_renovado"])
+        consultar.assert_not_called()
+
+    def test_renovar_com_erro_no_painel_nao_perde_o_pagamento(self):
+        def falha(usuario, dias):
+            raise NotImplementedError("clique final desativado")
+        self._painel(renovar_impl=falha)
         self._registrar_pagamento()
         with self._gateway_consultar():
             r = self.cliente.post("/renovar", json={"pagamento_id": "123456"})
-        self.assertEqual(r.status_code, 200)
-        self.assertFalse(r.get_json()["renovado"])
-        self.assertEqual(r.get_json()["motivo"], "nao_implementado")
+        self.assertEqual(r.status_code, 500)
         # continua na lista de "pagou e falta renovar"
         self.assertEqual([p["id"] for p in registro.listar_pagos_sem_renovacao()], ["123456"])
 
@@ -360,10 +378,11 @@ def _transacoes(*status_e_valores):
     }
 
 
-def _detalhes(status="active", centavos=3000):
+def _detalhes(status="active", centavos=3000, total_sales=0):
     """Resposta do GET /paymentlink/{id}."""
     return {"details": {"channel": "API", "charge": {
         "name": "Renovacao de plano", "status": status, "amount": centavos,
+        "totalSales": total_sales,
         "links": {"checkout": f"https://link.picpay.com/p/{LINK_ID}"}}}}
 
 
@@ -372,7 +391,7 @@ class _ServidorPicPay:
 
     def __init__(self, transacoes=None, detalhes=None, status_create=200,
                  corpo_erro=None, primeiro_pedido_401=False, resposta_create=None,
-                 status_inactive=200):
+                 status_inactive=200, status_transacoes=200):
         self.chamadas = []
         self.transacoes = transacoes if transacoes is not None else _transacoes()
         self.detalhes = detalhes if detalhes is not None else _detalhes()
@@ -381,6 +400,7 @@ class _ServidorPicPay:
         self.primeiro_pedido_401 = primeiro_pedido_401
         self.resposta_create = resposta_create
         self.status_inactive = status_inactive
+        self.status_transacoes = status_transacoes
 
     def __call__(self, metodo, url, **kw):
         self.chamadas.append((metodo, url, kw))
@@ -400,6 +420,8 @@ class _ServidorPicPay:
         if metodo == "POST" and url.endswith("/inactive"):
             return _RespostaFalsa(self.status_inactive, {})
         if url.endswith("/transactions"):
+            if self.status_transacoes != 200:
+                return _RespostaFalsa(self.status_transacoes, {})
             return _RespostaFalsa(200, self.transacoes)
         return _RespostaFalsa(200, self.detalhes)
 
@@ -631,6 +653,24 @@ class TestPicPayConsultar(_BasePicPay):
     def test_pagamento_unico_nao_e_sinalizado(self):
         self._com(_ServidorPicPay(transacoes=_transacoes(("PAYED", 3000))))
         self.assertIsNone(picpay.consultar(LINK_ID).status_detail)
+
+    def test_link_pago_e_ja_desativado_ainda_conta_como_pago(self):
+        # É o que acontece no fluxo real: o link é desativado assim que o
+        # pagamento é detectado, então /transactions passa a responder 404.
+        self._com(_ServidorPicPay(status_transacoes=404,
+                                  detalhes=_detalhes("deleted", 3000, total_sales=1)))
+        pag = picpay.consultar(LINK_ID)
+        self.assertTrue(pag.aprovado)
+        self.assertIsNone(pag.status_detail)
+        self.assertEqual(pag.valor, 30.0)
+
+    def test_link_desativado_sem_venda_fica_cancelado(self):
+        self._com(_ServidorPicPay(status_transacoes=404,
+                                  detalhes=_detalhes("deleted", 3000, total_sales=0)))
+        pag = picpay.consultar(LINK_ID)
+        self.assertEqual(pag.status, "cancelled")
+        self.assertEqual(pag.status_detail, "deleted")
+        self.assertFalse(pag.aprovado)
 
 
 class TestPicPayDesativar(_BasePicPay):

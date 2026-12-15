@@ -24,6 +24,7 @@ Precisa do Flask instalado:
     pip install flask
 """
 import atexit
+import os
 import re
 import signal
 import sys
@@ -145,7 +146,7 @@ PRECOS_TABELA = {1: 30.00, 3: 80.00, 6: 140.00}
 # MODO TESTE: enquanto não for None, TODO PIX sai com este valor (R$ 0,01),
 # mas o cliente continua vendo o preço de tabela no menu.
 # Pra produção, troque por None e o PIX passa a cobrar o preço de tabela.
-VALOR_PIX_TESTE = 0.01
+VALOR_PIX_TESTE = None
 
 
 def _preco_para(meses: int) -> float:
@@ -381,6 +382,12 @@ def renovar():
     if reg is None:
         return jsonify(erro="Pagamento não encontrado."), 404
 
+    # Idempotência antes de qualquer chamada externa: depois de pago o link
+    # pode ter sido desativado, então uma segunda chamada não pode depender
+    # de reconsultá-lo no PicPay.
+    if reg["renovado"]:
+        return jsonify(renovado=True, ja_renovado=True)
+
     try:
         pag = gateway.consultar(pagamento_id)
     except ErroPagamento as e:
@@ -421,11 +428,6 @@ def renovar():
         try:
             painel.garantir_login()
             ok = painel.renovar(reg["usuario"], dias=reg["dias"])
-        except NotImplementedError:
-            print(f"[API] Pagamento {pagamento_id} APROVADO ({reg['usuario']}), "
-                  "mas o clique final de confirmar no painel está desativado — "
-                  "o formulário foi preenchido, falta confirmar manualmente.")
-            return jsonify(renovado=False, motivo="nao_implementado")
         except PontosInsuficientesError as e:
             print(f"[API] Pagamento {pagamento_id} APROVADO ({reg['usuario']}), "
                   f"mas sem pontos no painel ({e}) — repor pontos e renovar manualmente.")
@@ -460,6 +462,19 @@ def pagamentos_pendentes():
     return jsonify(pendentes=registro.listar_pagos_sem_renovacao())
 
 
+@app.route("/pagamentos/<pagamento_id>/alerta", methods=["POST"])
+def marcar_pagamento_alertado(pagamento_id: str):
+    """Marca que o admin já foi avisado sobre este pagamento.
+
+    Tira o pagamento da lista de pendentes (inclusive depois de reiniciar o
+    bot) sem apagar o registro de que o cliente pagou. Idempotente.
+    """
+    if registro.obter(pagamento_id) is None:
+        return jsonify(erro="Pagamento não encontrado."), 404
+    registro.marcar_alertado(pagamento_id)
+    return jsonify(ok=True)
+
+
 @app.route("/saude", methods=["GET"])
 def saude():
     """Endpoint simples pra checar se a API está de pé (útil pro bot
@@ -472,4 +487,7 @@ if __name__ == "__main__":
         print("[API] AVISO: PICPAY_CLIENT_ID/PICPAY_CLIENT_SECRET não definidos — "
               "a renovação (pagamento) não vai funcionar.")
     _iniciar_paineis()
-    app.run(host="127.0.0.1", port=5000, threaded=True)
+    host = os.environ.get("API_HOST", "127.0.0.1")
+    porta = int(os.environ.get("API_PORT", "5000"))
+    print(f"[API] Escutando em http://{host}:{porta}")
+    app.run(host=host, port=porta, threaded=True)

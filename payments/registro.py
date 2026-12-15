@@ -20,9 +20,27 @@ CREATE TABLE IF NOT EXISTS pagamentos (
     renovado      INTEGER NOT NULL DEFAULT 0,
     criado_em     TEXT NOT NULL,
     atualizado_em TEXT NOT NULL,
-    renovado_em   TEXT
+    renovado_em   TEXT,
+    alertado_em   TEXT
 )
 """
+
+# Marca que o admin já foi avisado sobre um pagamento sem renovação.
+# Fica fora do status de propósito: /renovar reescreve o status com o que o
+# PicPay devolve, então o aviso precisa de um campo próprio.
+_COLUNA_ALERTADO = "alertado_em"
+_colunas_ok = False
+
+
+def _garantir_colunas(con) -> None:
+    """Migração leve: adiciona a coluna em bancos criados antes dela existir."""
+    global _colunas_ok
+    if _colunas_ok:
+        return
+    existentes = {linha[1] for linha in con.execute("PRAGMA table_info(pagamentos)")}
+    if _COLUNA_ALERTADO not in existentes:
+        con.execute(f"ALTER TABLE pagamentos ADD COLUMN {_COLUNA_ALERTADO} TEXT")
+    _colunas_ok = True
 
 
 def _caminho_db() -> Path:
@@ -41,6 +59,7 @@ def _conexao():
     con.row_factory = sqlite3.Row
     try:
         con.execute(_SQL_CRIAR)
+        _garantir_colunas(con)
         yield con
         con.commit()
     finally:
@@ -88,10 +107,25 @@ def marcar_renovado(pagamento_id: str) -> None:
 
 
 def listar_pagos_sem_renovacao() -> list[dict]:
-    """Clientes que pagaram (approved) e ainda não tiveram o plano renovado."""
+    """Clientes que pagaram (approved) e ainda não tiveram o plano renovado.
+
+    Não inclui os que o admin já foi avisado (alertado_em preenchido): o aviso
+    sai uma vez só e o pagamento sai da fila, sem apagar o registro.
+    """
     with _conexao() as con:
         linhas = con.execute(
             "SELECT * FROM pagamentos WHERE status = 'approved' AND renovado = 0 "
-            "ORDER BY criado_em"
+            "AND alertado_em IS NULL ORDER BY criado_em"
         ).fetchall()
     return [dict(l) for l in linhas]
+
+
+def marcar_alertado(pagamento_id: str) -> None:
+    """Registra que o admin já foi avisado. Idempotente: só grava a 1ª vez."""
+    agora = _agora()
+    with _conexao() as con:
+        con.execute(
+            "UPDATE pagamentos SET alertado_em = ?, atualizado_em = ? "
+            "WHERE id = ? AND alertado_em IS NULL",
+            (agora, agora, str(pagamento_id)),
+        )

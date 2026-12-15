@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 import os
+import shutil
 import time
 
 from selenium import webdriver
@@ -30,6 +31,13 @@ DIR_PERFIS_CHROME = Path(
     or os.environ.get("LOCALAPPDATA")
     or os.path.expanduser("~/.local/share")
 ) / "PainelBot" / "perfis_chrome"
+
+# Navegador e driver. No Windows, sem estas variáveis, usa o Chrome instalado
+# e baixa o driver automaticamente (comportamento original). Em VM/container
+# Linux (ex.: Oracle Cloud), apontamos para o Chromium do sistema — não existe
+# Chrome oficial para ARM64, então o Chromium do apt é o caminho.
+CHROME_BIN = os.environ.get("CHROME_BIN") or None
+CHROMEDRIVER_PATH = os.environ.get("CHROMEDRIVER_PATH") or None
 
 
 @dataclass
@@ -95,20 +103,36 @@ class PainelBase(ABC):
             return  # já está rodando, não abre outro
 
         options = Options()
+        if CHROME_BIN:
+            options.binary_location = CHROME_BIN
         if config.HEADLESS:
             options.add_argument("--headless=new")
         options.add_argument("--no-sandbox")
         options.add_argument("--disable-dev-shm-usage")
         options.add_argument("--window-size=1366,900")
+        if os.name != "nt":
+            # VM/container normalmente não tem GPU: evita falhas de renderização.
+            options.add_argument("--disable-gpu")
 
         # Perfil salvo fora do projeto (fora de qualquer pasta sincronizada
         # por nuvem — ver comentário em DIR_PERFIS_CHROME acima).
         caminho_perfil = DIR_PERFIS_CHROME / f"perfil_chrome_{self.__class__.__name__}"
         caminho_perfil.mkdir(parents=True, exist_ok=True)
+        # Se o container/VM foi encerrado sem o Chrome fechar direito, os
+        # arquivos Singleton* (lock/socket/cookie) ficam no perfil e impedem
+        # uma nova abertura. Remove antes de iniciar o navegador.
+        for singleton in caminho_perfil.glob("Singleton*"):
+            try:
+                if singleton.is_dir() and not singleton.is_symlink():
+                    shutil.rmtree(singleton)
+                else:
+                    singleton.unlink()
+            except OSError as e:
+                print(f"[{self.__class__.__name__}] Aviso ao remover {singleton.name}: {e}")
         options.add_argument(f"--user-data-dir={caminho_perfil}")
         print(f"[{self.__class__.__name__}] Usando perfil do Chrome em: {caminho_perfil}")
 
-        service = Service(ChromeDriverManager().install())
+        service = Service(CHROMEDRIVER_PATH or ChromeDriverManager().install())
         self.driver = webdriver.Chrome(service=service, options=options)
         self.wait = WebDriverWait(self.driver, self.TIMEOUT)
 

@@ -147,7 +147,11 @@ def _chamar(metodo: str, url: str, json: dict | None = None,
                        f"({metodo} {urlparse(url).path}): {_texto_de_html(resp.text or '')}")
         else:
             detalhe = _mensagem_erro(corpo) or (resp.text or "")[:300]
-        raise ErroPagamento(f"PicPay respondeu {resp.status_code}: {detalhe}")
+        erro = ErroPagamento(f"PicPay respondeu {resp.status_code}: {detalhe}")
+        # Guardado à parte pra quem chama distinguir, por exemplo, um link
+        # que não existe mais (404) de uma falha de rede/servidor.
+        erro.status_code = resp.status_code
+        raise erro
 
     return corpo if isinstance(corpo, dict) else {}
 
@@ -294,7 +298,28 @@ def consultar(pagamento_id: str) -> Pagamento:
     (via detalhes do link) ou ainda pendente."""
     base = f"{_api_url()}/paymentlink/{pagamento_id}"
 
-    transacoes = _chamar("GET", f"{base}/transactions").get("transactions") or []
+    try:
+        transacoes = _chamar("GET", f"{base}/transactions").get("transactions") or []
+    except ErroPagamento as e:
+        # Quando o link é desativado (é o que fazemos logo depois de detectar
+        # o pagamento), o PicPay apaga as transações e o endpoint passa a
+        # responder 404. Os detalhes do link continuam acessíveis e trazem
+        # totalSales, que usamos pra não perder a prova do pagamento.
+        if getattr(e, "status_code", None) != 404:
+            raise
+        cobranca = _detalhes_do_link(_chamar("GET", base))
+        total = int(cobranca.get("totalSales") or 0)
+        valor = round((cobranca.get("amount") or 0) / 100, 2)
+        if total >= 1:
+            return Pagamento(
+                id=str(pagamento_id),
+                status="approved",
+                status_detail="multiple_paid" if total > 1 else None,
+                valor=valor,
+            )
+        return Pagamento(id=str(pagamento_id), status="cancelled",
+                         status_detail="deleted", valor=valor)
+
     status, valor_pago = _resumir_transacoes(transacoes)
 
     # Pago/estornado já decide; só consulta os detalhes quando falta

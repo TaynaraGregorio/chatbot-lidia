@@ -18,12 +18,16 @@ ser instalado separadamente:
 1. Baixe o instalador em: https://github.com/UB-Mannheim/tesseract/wiki
 2. Instale com as opções padrão (caminho comum:
    `C:\Program Files\Tesseract-OCR\tesseract.exe`)
-3. Se `utils/captcha.py` não achar o Tesseract automaticamente, adicione
-   no topo do arquivo, logo após os imports:
+3. Se o Tesseract não for achado automaticamente, defina a variável de
+   ambiente `TESSERACT_CMD` no `.env` com o caminho do executável:
 
-   ```python
-   pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
    ```
+   TESSERACT_CMD=C:\Program Files\Tesseract-OCR\tesseract.exe
+   ```
+
+   O código procura nesta ordem: `TESSERACT_CMD` → `tesseract` no `PATH` →
+   caminhos padrão do Windows. No Linux/Docker o pacote `tesseract-ocr` já
+   deixa no `PATH` e nada precisa ser configurado.
 
 ## 2. Credenciais
 
@@ -65,9 +69,99 @@ de qual `TODO` ainda está errado.
 
 ## Próximos passos (depois que o login e a busca estiverem validados)
 
-- [ ] Capturar manualmente a ação de renovação no painel e implementar
-      `PainelUniTV.renovar()`
+- [x] Renovação no painel (`PainelUniTV.renovar()`): clica em "Confirm", no
+      "OK" do segundo diálogo e no "got it" do aviso final, e confere que a
+      data de vencimento avançou (ela pode levar alguns minutos para atualizar)
 - [ ] Replicar `panels/unitv.py` como `panels/uniplay.py` para o segundo painel
 - [ ] Módulo de pagamento (Mercado Pago)
 - [ ] Webhook do WhatsApp Cloud API
 - [ ] Orquestrador que liga tudo
+
+## 5. Hospedagem (VM Linux / Docker)
+
+O bot **não pode** rodar em hospedagem serverless (Vercel, Netlify, Cloudflare
+Workers): ele precisa de um Chrome de verdade, do Tesseract instalado, de uma
+conexão WebSocket permanente com o WhatsApp e de **disco que não apaga**.
+
+Como ele só faz chamadas de saída, **não é necessário domínio, túnel nem URL
+pública**.
+
+### 5.1 O que precisa persistir
+
+| Caminho | Conteúdo | Se perder |
+|---|---|---|
+| `data/api/perfis/` | login do painel UniTV | precisa logar de novo (e refazer captcha) |
+| `data/api/pagamentos/pagamentos.db` | histórico de pagamentos | perde o controle de "já renovado" |
+| `data/auth_info/` | sessão do WhatsApp (Baileys) | **precisa escanear o QR Code de novo** |
+
+### 5.2 Opção A — Docker Compose (recomendado)
+
+```bash
+# na VM, dentro do projeto
+cp .env.example .env      # e preencha os valores reais
+docker compose up -d --build
+docker compose logs -f bot    # o QR Code do WhatsApp aparece aqui
+```
+
+A primeira vez pede o QR Code. Escaneie com o **número de testes** (não use o
+número de atendimento). Depois disso a sessão fica em `data/auth_info/` e não
+pede mais.
+
+Para atualizar o código: `git pull && docker compose up -d --build`.
+
+### 5.3 Opção B — direto na VM com systemd
+
+```bash
+sudo apt update
+sudo apt install -y chromium chromium-driver tesseract-ocr tesseract-ocr-por \
+                    python3-venv nodejs npm git
+
+sudo useradd -r -m -d /opt/chatbot painelbot
+sudo git clone https://github.com/TaynaraGregorio/chatbot-lidia.git /opt/chatbot
+cd /opt/chatbot
+
+sudo -u painelbot python3 -m venv .venv
+sudo -u painelbot .venv/bin/pip install -r requirements.txt
+
+# build do bot Node
+cd whatsapp-bot && sudo -u painelbot npm ci --omit=dev && cd ..
+
+# .env e pastas de dados
+sudo -u painelbot cp .env.example .env      # edite depois com seus valores
+sudo -u painelbot mkdir -p data/perfis data/auth_info
+
+sudo cp deploy/painelbot-api.service deploy/painelbot-bot.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now painelbot-api painelbot-bot
+
+journalctl -u painelbot-bot -f    # acompanhar (QR Code aparece aqui)
+```
+
+### 5.4 Variáveis de ambiente usadas só na hospedagem
+
+| Variável | Padrão | Para quê |
+|---|---|---|
+| `API_HOST` / `API_PORT` | `127.0.0.1` / `5000` | onde a API escuta |
+| `TESSERACT_CMD` | auto | caminho do Tesseract |
+| `CHROME_BIN` | auto | binário do navegador (Linux: `/usr/bin/chromium`) |
+| `CHROMEDRIVER_PATH` | auto | driver (Linux: `/usr/bin/chromedriver`) |
+| `PERFIS_DIR` | `%LOCALAPPDATA%` ou `~/.local/share` | perfil do Chrome |
+| `PAGAMENTOS_DB` | idem | banco SQLite |
+| `PYTHON_API_URL` | `http://127.0.0.1:5000` | bot Node → API |
+| `ADMIN_NUMERO` | vazio | WhatsApp que recebe alertas (só dígitos, com DDI) |
+
+Com `ADMIN_NUMERO` preenchido, o bot verifica a cada 5 minutos se há pagamento
+aprovado sem renovação (`/pagamentos/pendentes`) e manda **um** aviso por
+pagamento — nenhum outro serviço é necessário e não há custo por mensagem.
+
+### 5.5 Antes de testar com clientes reais
+
+- `PICPAY_AMBIENTE=homologacao` até a renovação automática estar validada com
+  um pagamento de teste — em `producao` o bot **cobra de verdade**.
+- Valide primeiro a renovação sozinha, sem cobrar:
+  `python -m tests.test_renovar_unitv fuqshf 1` (não clica em Confirm) e só
+  depois `python -m tests.test_renovar_unitv fuqshf 1 --confirmar` (gasta 1
+  ponto do painel).
+- Use um **número de WhatsApp separado** para os testes (Baileys é não
+  oficial; o número principal corre risco de banimento).
+- Confira `PRECO_RENOVACAO` e `DIAS_RENOVACAO` antes de liberar.

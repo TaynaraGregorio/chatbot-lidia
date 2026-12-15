@@ -1,3 +1,4 @@
+import { envCarregado, caminhoEnv } from "./env.js";
 import makeWASocket, {
   useMultiFileAuthState,
   DisconnectReason,
@@ -14,6 +15,8 @@ import {
   renovarPlano,
   listarPlanos,
   expirarPagamento,
+  listarPagamentosPendentes,
+  marcarPagamentoAlertado,
 } from "./pythonApi.js";
 
 // "silent" pra não poluir o console com o log interno do Baileys —
@@ -85,7 +88,24 @@ let sockAtual = null;
 // Pagamentos que já têm uma tarefa acompanhando (evita duplicar).
 const pagamentosEmMonitoramento = new Set();
 
+// Alerta de "pagou mas não renovou": de quanto em quanto tempo a API é
+// consultada. 5 min é suficiente — não é uma emergência de segundos.
+const INTERVALO_ALERTA_PENDENTES_MS = 5 * 60 * 1000;
+
+// IDs já avisados, para não repetir a mesma mensagem a cada checagem.
+const pendentesJaAvisados = new Set();
+
+// Timer do alerta (null = desligado). Guard contra timers duplicados quando
+// o WhatsApp reconecta e "connection.update" dispara de novo.
+let timerAlertaPendentes = null;
+
 async function iniciarBot() {
+  console.log(
+    envCarregado
+      ? `[Bot] Variáveis carregadas de ${caminhoEnv}`
+      : "[Bot] Nenhum .env encontrado — usando variáveis do ambiente."
+  );
+
   // Guarda a sessão do WhatsApp (chaves de criptografia, etc.) em disco,
   // na pasta auth_info — é isso que permite não escanear o QR de novo
   // toda vez que o processo reinicia.
@@ -128,6 +148,7 @@ async function iniciarBot() {
       }
     } else if (connection === "open") {
       console.log("[Bot] Conectado ao WhatsApp com sucesso!");
+      iniciarAlertaPendentes();
     }
   });
 
@@ -262,6 +283,13 @@ async function comAvisoDeEspera(sock, remoteJid, promessa, aposMs = 15_000) {
 
 function formatarData(iso) {
   return new Date(iso).toLocaleDateString("pt-BR");
+}
+
+function formatarDataHora(iso) {
+  if (!iso) return "data desconhecida";
+  const data = new Date(iso);
+  if (Number.isNaN(data.getTime())) return String(iso);
+  return data.toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" });
 }
 
 function formatarValor(valor) {
@@ -685,30 +713,24 @@ async function concluirRenovacao(remoteJid, pagamentoId, usuario) {
       remoteJid,
       `✅ Pagamento confirmado e plano renovado!${novaData}\n\nObrigado! 🙌`
     );
-  } else if (resultado?.motivo === "nao_implementado") {
-    // MODO TESTE: a API chegou até o modal do painel (meses selecionados),
-    // mas o clique final de confirmar ainda está desativado.
-    await enviarSeguro(
-      sockAtual,
-      remoteJid,
-      "✅ Pagamento confirmado! A renovação já foi preparada no painel — " +
-        "só falta confirmar lá. (modo de teste)"
-    );
-    await notificarAdmin(
-      `🧪 Pagamento ${pagamentoId} APROVADO — usuário ${usuario} (${remoteJid}). ` +
-        `Renovação preparada no painel; só falta confirmar manualmente.`
-    );
   } else {
     motivoFalha = resultado?.motivo || motivoFalha;
     await enviarSeguro(
       sockAtual,
       remoteJid,
-      "✅ Pagamento confirmado! Sua renovação será concluída pela nossa equipe em instantes."
+      `✅ *Recebemos seu pagamento!*\n\n` +
+        `⚠️ Não consegui concluir a renovação automática agora.\n\n` +
+        `*Código do pagamento:* ${pagamentoId}\n` +
+        `*Usuário:* ${usuario}\n\n` +
+        `${instrucaoContatoAdmin()}\n\n` +
+        `Seu pagamento está registrado — nada será perdido.`
     );
-    await notificarAdmin(
+    const avisadoFalha = await notificarAdmin(
       `⚠️ Pagamento ${pagamentoId} APROVADO — usuário ${usuario} (${remoteJid}). ` +
         `Renovação NÃO concluída (${motivoFalha}). Renovar manualmente.`
     );
+    // Evita que a checagem periódica avise o MESMO pagamento de novo.
+    if (avisadoFalha) await registrarAvisoAdmin(pagamentoId);
   }
 
   if (getSession(remoteJid).pagamentoId === pagamentoId) {
@@ -718,8 +740,119 @@ async function concluirRenovacao(remoteJid, pagamentoId, usuario) {
 
 async function notificarAdmin(texto) {
   console.warn("[Bot]", texto);
-  if (!ADMIN_NUMERO) return;
-  await enviarSeguro(sockAtual, `${ADMIN_NUMERO}@s.whatsapp.net`, texto);
+  if (!ADMIN_NUMERO || !sockAtual) return false;
+
+  // Envio direto (em vez de enviarSeguro) para saber se deu certo: quem chama
+  // o alerta periódico só marca como "já avisado" quando a mensagem saiu.
+  try {
+    await sockAtual.sendMessage(`${ADMIN_NUMERO}@s.whatsapp.net`, { text: texto });
+    return true;
+  } catch (erro) {
+    console.error("[Bot] Falha ao avisar admin:", erro?.message || erro);
+    return false;
+  }
+}
+
+/**
+ * Texto de "como falar com o atendimento" para quando a renovação automática
+ * dá errado. Com ADMIN_NUMERO configurado, gera também o link direto do
+ * WhatsApp — o cliente toca e já cai na conversa certa.
+ */
+function instrucaoContatoAdmin() {
+  if (!ADMIN_NUMERO) {
+    return "Fale com o atendimento informando o código do pagamento e seu usuário.";
+  }
+
+  const formatado = ADMIN_NUMERO.replace(
+    /^55(\d{2})(\d{4,5})(\d{4})$/,
+    "+55 ($1) $2-$3"
+  );
+
+  return (
+    "Fale com o atendimento pelo WhatsApp informando o código do pagamento:\n" +
+    `https://wa.me/${ADMIN_NUMERO}\n` +
+    `Atendimento: ${formatado}`
+  );
+}
+
+/**
+ * Depois de avisar o admin, tira o pagamento da fila.
+ *
+ * O Set evita repetir dentro desta execução e a API torna isso permanente
+ * (sobrevive a restart) sem apagar o registro de que o cliente pagou.
+ */
+async function registrarAvisoAdmin(pagamentoId) {
+  pendentesJaAvisados.add(pagamentoId);
+  try {
+    await marcarPagamentoAlertado(pagamentoId);
+  } catch (erro) {
+    console.warn(
+      `[Bot] Aviso enviado, mas não consegui marcar ${pagamentoId} como alertado:`,
+      erro?.message || erro
+    );
+  }
+}
+
+/**
+ * Liga a checagem periódica de "pagou mas não renovou".
+ *
+ * Chamada toda vez que a conexão abre. O guard evita criar um timer novo a
+ * cada reconexão (senão os alertas se multiplicariam).
+ */
+function iniciarAlertaPendentes() {
+  if (timerAlertaPendentes) return;
+
+  if (!ADMIN_NUMERO) {
+    console.log(
+      "[Bot] ADMIN_NUMERO não definido — alerta de pagamento sem renovação desativado."
+    );
+    return;
+  }
+
+  // Primeira checagem logo depois de conectar: pega pendências que ficaram
+  // de um restart (bot caiu no meio de uma renovação, por exemplo).
+  setTimeout(verificarPendencias, 15_000);
+  timerAlertaPendentes = setInterval(verificarPendencias, INTERVALO_ALERTA_PENDENTES_MS);
+  console.log(
+    "[Bot] Alerta de pagamento sem renovação ativo (a cada " +
+      `${INTERVALO_ALERTA_PENDENTES_MS / 60_000} min, para ${ADMIN_NUMERO}).`
+  );
+}
+
+/**
+ * Consulta a API pelos pagamentos aprovados e ainda não renovados e avisa o
+ * admin uma única vez por pagamento.
+ *
+ * Silencioso em caso de falha: se a API Python estiver reiniciando, só
+ * registra no console e tenta de novo no próximo ciclo.
+ */
+async function verificarPendencias() {
+  if (!ADMIN_NUMERO || !sockAtual) return;
+
+  let pendentes;
+  try {
+    pendentes = await listarPagamentosPendentes();
+  } catch (erro) {
+    console.warn("[Bot] Não consegui checar pagamentos pendentes:", erro.message);
+    return;
+  }
+
+  for (const pendente of pendentes || []) {
+    if (!pendente?.id || pendentesJaAvisados.has(pendente.id)) continue;
+
+    const enviado = await notificarAdmin(
+      "🚨 *Pagamento sem renovação*\n\n" +
+        `*Pagamento:* ${pendente.id}\n` +
+        `*Usuário:* ${pendente.usuario} (painel ${pendente.painel})\n` +
+        `*Valor:* ${formatarValor(pendente.valor)}\n` +
+        `*Pago em:* ${formatarDataHora(pendente.criado_em)}\n\n` +
+        "O cliente pagou, mas o plano não foi renovado. Confira no painel e renove manualmente."
+    );
+
+    // Só marca como avisado se a mensagem realmente saiu — assim uma falha
+    // momentânea de rede é tentada de novo no próximo ciclo.
+    if (enviado) await registrarAvisoAdmin(pendente.id);
+  }
 }
 
 function formatarResposta(resultado) {
