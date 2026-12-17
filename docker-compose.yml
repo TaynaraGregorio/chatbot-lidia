@@ -1,4 +1,5 @@
-# Sobe a API Python e o bot do WhatsApp juntos (VM Oracle ARM64 / Ubuntu).
+# Sobe a API Python e o bot do WhatsApp juntos (VPS Linux com Docker,
+# x86_64 ou ARM64, incluindo planos de 2 GB de RAM como RoxyCloud/MagnoHost).
 #
 #   docker compose up -d --build    # primeira vez
 #   docker compose logs -f          # acompanhar (QR Code do WhatsApp aparece aqui)
@@ -32,7 +33,16 @@ services:
     volumes:
       - ./data/api/perfis:/data/perfis
       - ./data/api/pagamentos:/data/pagamentos
-    shm_size: 1gb
+    # O Chrome roda com --disable-dev-shm-usage (panels/base.py), então não
+    # precisa de 1 GB de /dev/shm; 256 MB bastam e economizam RAM em VPS de 2 GB.
+    shm_size: 256m
+    # Limita os logs do Docker: sem isso o json-file cresce sem parar e enche
+    # o disco da VPS (20 GB) com o bot rodando 24/7.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
     networks:
       - interna
@@ -49,6 +59,11 @@ services:
       PYTHON_API_URL: http://api:5000
     volumes:
       - ./data/auth_info:/app/auth_info
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     depends_on:
       - api
     restart: unless-stopped

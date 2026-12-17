@@ -109,6 +109,8 @@ pede mais.
 
 Para atualizar o código: `git pull && docker compose up -d --build`.
 
+> Guia detalhado, do zero (compra da VPS até o bot no ar): `deploy/GUIA_HOSPEDAGEM.md`.
+
 ### 5.3 Opção B — direto na VM com systemd
 
 ```bash
@@ -165,3 +167,28 @@ pagamento — nenhum outro serviço é necessário e não há custo por mensagem
 - Use um **número de WhatsApp separado** para os testes (Baileys é não
   oficial; o número principal corre risco de banimento).
 - Confira `PRECO_RENOVACAO` e `DIAS_RENOVACAO` antes de liberar.
+
+### 5.6 VPS pequena (2 GB de RAM)
+
+Planos de entrada com 2 GB (RoxyCloud, MagnoHost etc.) funcionam, mas crie
+**swap antes de qualquer build**:
+
+```bash
+fallocate -l 2G /swapfile && chmod 600 /swapfile
+mkswap /swapfile && swapon /swapfile
+echo '/swapfile none swap sw 0 0' >> /etc/fstab
+sysctl -w vm.swappiness=10
+```
+
+O `docker-compose.yml` já está ajustado para esse tamanho: `shm_size: 256m`
+(o Chrome usa `--disable-dev-shm-usage`) e rotação de logs do Docker (3
+arquivos de 10 MB por serviço, para não encher o disco de 20 GB rodando 24/7).
+
+Depois de cada build, limpe as camadas antigas:
+
+```bash
+docker system prune -f
+```
+
+Acompanhe com `free -h` e `docker stats`. Se a API for morta por falta de
+memória mesmo com swap, o plano de 4 GB é o próximo passo.
